@@ -171,11 +171,21 @@ impl<'ctx, 'vmm> AttachContext<'ctx, 'vmm> {
             // PCI notifications do not have an inline queue dispatch path.
             num_sync_queues: 0,
             register_fn: Box::new(|vmm, intc, device| {
-                attach_pci_device(vmm, intc, device).map_err(|e| {
-                    ConfigurationError::Internal(
-                        format!("cannot register the device on the PCI bus: {e}").into(),
-                    )
-                })?;
+                // virtio-pci can't carry a shared memory region, so a device
+                // with one goes on virtio-mmio.
+                if device.lock().unwrap().shm_region().is_some() {
+                    attach_mmio_device(vmm, intc, device).map_err(|e| {
+                        ConfigurationError::Internal(
+                            format!("cannot register the device on the MMIO bus: {e}").into(),
+                        )
+                    })?;
+                } else {
+                    attach_pci_device(vmm, intc, device).map_err(|e| {
+                        ConfigurationError::Internal(
+                            format!("cannot register the device on the PCI bus: {e}").into(),
+                        )
+                    })?;
+                }
                 Ok(())
             }),
             #[cfg(target_os = "macos")]
@@ -423,6 +433,9 @@ pub struct MmioDeviceManager<'vmm> {
 /// Available on x86_64 Linux and Windows hosts, where the VM must enable ACPI
 /// with [`VmmBuilder::acpi`](crate::api::vmm_builder::VmmBuilder::acpi), and on
 /// aarch64 Linux hosts, where the device tree describes the PCI host bridge.
+///
+/// A device with a shared memory region, such as a GPU with blob resources or
+/// virtio-fs with a DAX window, is attached over virtio-mmio instead.
 #[cfg(any(
     all(
         target_arch = "x86_64",

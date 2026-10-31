@@ -551,11 +551,6 @@ fn configuration_error(e: crate::vmm::builder::StartMicrovmError) -> Configurati
             any(target_os = "linux", target_os = "windows")
         ))]
         PciRequiresAcpi => "acpi",
-        #[cfg(all(
-            target_arch = "x86_64",
-            any(target_os = "linux", target_os = "windows")
-        ))]
-        PciSharedMemoryNotSupported => "devices",
         NetDeviceNotConfigured => "devices",
         InitrdLoad | KernelDoesNotFit(..) | MissingMemSizeConfig => "ram_mib",
         ImageBz2Decoder(_)
