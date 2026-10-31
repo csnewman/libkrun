@@ -542,7 +542,7 @@ impl BlockWorker {
             }
             VIRTIO_BLK_T_FLUSH => match disk.cache_type() {
                 CacheType::Writeback => {
-                    let diskfile = disk.file.write().unwrap();
+                    let diskfile = disk.file.read().unwrap();
                     diskfile.flush().map_err(RequestError::FlushingToDisk)?;
                     diskfile.sync().map_err(RequestError::FlushingToDisk)?;
                     Ok(0)
@@ -585,13 +585,16 @@ impl BlockWorker {
                     .checked_mul(512)
                     .ok_or(RequestError::InvalidDataLength)?;
                 let unmap = (discard_write_data.flags & VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP) != 0;
-                let mut diskfile = disk.file.write().unwrap();
                 if unmap {
-                    diskfile
+                    disk.file
+                        .write()
+                        .unwrap()
                         .discard_to_zero(offset, discard_write_data.num_sectors as u64 * 512)
                         .map_err(RequestError::DiscardingToZero)?;
                 } else {
-                    diskfile
+                    disk.file
+                        .read()
+                        .unwrap()
                         .write_zeroes(offset, discard_write_data.num_sectors as u64 * 512)
                         .map_err(RequestError::WritingZeroes)?;
                 }
