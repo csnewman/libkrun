@@ -9,7 +9,6 @@ use std::fmt::{Display, Formatter};
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use devices::Bus;
 #[cfg(target_arch = "x86_64")]
 use devices::pci::ConfigMechanism1;
 use devices::pci::{
@@ -19,6 +18,7 @@ use devices::pci::{
 use devices::virtio::{
     CreatePciTransportError, VIRTIO_PCI_BAR0_SIZE, VirtioDevice, VirtioPciTransport,
 };
+use devices::{Bus, Snapshottable};
 use kvm_bindings::kvm_msi;
 use kvm_ioctls::{IoEventAddress, NoDatamatch, VmFd};
 use utils::eventfd::EventFd;
@@ -78,6 +78,7 @@ pub struct PciHostManager {
     /// The GIC ITS, through which functions added after it send MSIs.
     #[cfg(target_arch = "aarch64")]
     its: Option<kvm_ioctls::DeviceFd>,
+    snapshottables: Vec<(String, Arc<Mutex<dyn Snapshottable>>)>,
 }
 
 struct KvmPciIntxLine {
@@ -167,7 +168,13 @@ impl PciHostManager {
             functions: Vec::new(),
             #[cfg(target_arch = "aarch64")]
             its: None,
+            snapshottables: Vec::new(),
         }
+    }
+
+    /// The functions' transports, for a snapshot, in registration order.
+    pub fn snapshottables(&self) -> &[(String, Arc<Mutex<dyn Snapshottable>>)] {
+        &self.snapshottables
     }
 
     /// Creates the GIC ITS, through which the functions added after it
@@ -270,12 +277,19 @@ impl PciHostManager {
         let events = transport.queue_notify_events();
         transport.set_queue_notifications(Arc::new(KvmQueueNotifications { vm, events }));
 
-        let function: Arc<Mutex<dyn PciFunction>> = Arc::new(Mutex::new(transport));
+        // Named apart from the MMIO devices, which may be of the same kind.
+        let id = super::super::snapshot_id(
+            &self.snapshottables,
+            &format!("pci.{}", transport.device().lock().unwrap().device_name()),
+        );
+        let transport = Arc::new(Mutex::new(transport));
+        let function: Arc<Mutex<dyn PciFunction>> = transport.clone();
         self.root
             .lock()
             .expect("Poisoned PCI root lock")
             .insert(address, function)
             .map_err(Error::PciRoot)?;
+        self.snapshottables.push((id, transport));
 
         #[cfg(target_arch = "x86_64")]
         let info = PciFunctionInfo {
