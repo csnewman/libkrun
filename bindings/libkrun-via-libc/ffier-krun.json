@@ -592,22 +592,40 @@
         }
       ],
       "cfg": {
-        "kind": "all",
+        "kind": "any",
         "value": [
           {
-            "kind": "target_arch",
-            "value": "x86_64"
-          },
-          {
-            "kind": "any",
+            "kind": "all",
             "value": [
               {
-                "kind": "target_os",
-                "value": "linux"
+                "kind": "target_arch",
+                "value": "x86_64"
+              },
+              {
+                "kind": "any",
+                "value": [
+                  {
+                    "kind": "target_os",
+                    "value": "linux"
+                  },
+                  {
+                    "kind": "target_os",
+                    "value": "windows"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "kind": "all",
+            "value": [
+              {
+                "kind": "target_arch",
+                "value": "aarch64"
               },
               {
                 "kind": "target_os",
-                "value": "windows"
+                "value": "linux"
               }
             ]
           }
@@ -4139,22 +4157,40 @@
         }
       ],
       "cfg": {
-        "kind": "all",
+        "kind": "any",
         "value": [
           {
-            "kind": "target_arch",
-            "value": "x86_64"
-          },
-          {
-            "kind": "any",
+            "kind": "all",
             "value": [
               {
-                "kind": "target_os",
-                "value": "linux"
+                "kind": "target_arch",
+                "value": "x86_64"
+              },
+              {
+                "kind": "any",
+                "value": [
+                  {
+                    "kind": "target_os",
+                    "value": "linux"
+                  },
+                  {
+                    "kind": "target_os",
+                    "value": "windows"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "kind": "all",
+            "value": [
+              {
+                "kind": "target_arch",
+                "value": "aarch64"
               },
               {
                 "kind": "target_os",
-                "value": "windows"
+                "value": "linux"
               }
             ]
           }
