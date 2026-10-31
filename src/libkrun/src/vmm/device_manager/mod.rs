@@ -8,6 +8,19 @@
 /// Interrupt line allocation shared by the device managers.
 pub mod irq;
 
+/// A device's name in a snapshot: its virtio name and how many devices of
+/// that name came before it, which a VM built again from the same
+/// configuration gives it again.
+#[cfg(target_os = "linux")]
+pub(crate) fn snapshot_id<T>(registered: &[(String, T)], name: &str) -> String {
+    let prefix = format!("{name}.");
+    let n = registered
+        .iter()
+        .filter(|(id, _)| id.starts_with(&prefix))
+        .count();
+    format!("{prefix}{n}")
+}
+
 /// Legacy Device Manager.
 pub mod legacy;
 
