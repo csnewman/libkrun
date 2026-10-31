@@ -5,6 +5,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the THIRD-PARTY file.
 use crate::Error as DeviceError;
+#[cfg(unix)]
+use crate::virtio::PauseError;
 use crate::virtio::net::Result;
 use crate::virtio::net::{NUM_QUEUES, QUEUE_CONFIG};
 use crate::virtio::queue::Error as QueueError;
@@ -101,7 +103,8 @@ pub struct Net {
     worker: Option<NetWorker>,
     #[cfg(unix)]
     worker: Option<NetWorkerHandle>,
-    /// The worker that a reset stopped, which the next activation runs again.
+    /// The worker that a reset or a pause stopped, which the next activation or the resume runs
+    /// again.
     #[cfg(unix)]
     stopped_worker: Option<Box<NetWorker>>,
 }
@@ -291,6 +294,36 @@ impl VirtioDevice for Net {
 
     fn is_activated(&self) -> bool {
         self.device_state.is_activated()
+    }
+
+    #[cfg(unix)]
+    fn pause(&mut self) -> std::result::Result<Vec<DeviceQueue>, PauseError> {
+        let worker = self
+            .worker
+            .take()
+            .ok_or_else(|| PauseError::Failed("virtio-net has no worker".into()))?
+            .stop()
+            .map_err(|_| PauseError::Failed("the virtio-net worker panicked".into()))?;
+        let queues = worker.queues();
+        self.stopped_worker = Some(worker);
+        Ok(queues)
+    }
+
+    /// Runs a paused worker again, or connects a new one on a device restored from a snapshot.
+    #[cfg(unix)]
+    fn resume(
+        &mut self,
+        mem: GuestMemoryMmap,
+        interrupt: InterruptTransport,
+        queues: Vec<DeviceQueue>,
+    ) -> ActivateResult {
+        match self.stopped_worker.take() {
+            Some(worker) => {
+                self.worker = Some(worker.run());
+                Ok(())
+            }
+            None => self.activate(mem, interrupt, queues),
+        }
     }
 
     fn reset(&mut self) -> bool {

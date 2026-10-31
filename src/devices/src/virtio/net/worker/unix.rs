@@ -116,6 +116,14 @@ impl NetWorker {
         Ok(())
     }
 
+    /// Copies of the worker's queues, for a snapshot.
+    pub fn queues(&self) -> Vec<DeviceQueue> {
+        [&self.rx_q, &self.tx_q]
+            .into_iter()
+            .map(|dq| DeviceQueue::new(dq.queue.copy(), dq.event.clone()))
+            .collect()
+    }
+
     // Boxed because the frame buffers are too large to pass between threads by value.
     pub fn run(self: Box<Self>) -> NetWorkerHandle {
         let stop_evt = EventFd::new(EFD_NONBLOCK).unwrap();
