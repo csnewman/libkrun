@@ -1,7 +1,7 @@
 mod device;
 mod protocol;
 mod record;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod snapshot;
 pub(crate) mod virtio_gpu;
 mod worker;
