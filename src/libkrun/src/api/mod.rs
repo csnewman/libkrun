@@ -52,6 +52,8 @@ pub use device_builders::{AttachDevice, DeviceManager, MmioDeviceManager, TsiFla
 pub use device_builders::{ConsoleBuilder, ConsoleDevice, TermSize};
 #[cfg(feature = "gpu")]
 pub use device_builders::{GpuCapset, GpuDevice};
+#[cfg(all(target_os = "linux", not(feature = "tee")))]
+pub use device_builders::{MemDevice, MemDeviceHandle};
 #[cfg(all(feature = "gpu", target_os = "linux"))]
 pub use devices::virtio::CrossDomainChannel;
 #[cfg(not(feature = "tee"))]
@@ -126,6 +128,12 @@ ffier::library_definition!("krun", library_tag = 1,
     crate::api::device_builders::RtcDevice = 27,
     #[cfg(target_os = "linux")]
     crate::api::device_builders::AttachDevice for crate::api::device_builders::RtcDevice,
+    #[cfg(all(target_os = "linux", not(feature = "tee")))]
+    crate::api::device_builders::MemDevice = 43,
+    #[cfg(all(target_os = "linux", not(feature = "tee")))]
+    crate::api::device_builders::MemDeviceHandle = 44,
+    #[cfg(all(target_os = "linux", not(feature = "tee")))]
+    crate::api::device_builders::AttachDevice for crate::api::device_builders::MemDevice,
     #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
     crate::api::device_builders::AttachDevice for crate::api::device_builders::FsDevice,
     crate::api::device_builders::AttachDevice for crate::api::device_builders::ConsoleDevice,
