@@ -11,8 +11,17 @@ use vm_memory::{GuestAddress, GuestMemoryMmap, GuestRegionMmap};
 pub enum Error {
     #[cfg(any(feature = "gpu", feature = "vhost-user"))]
     DuplicatedGpuRegion,
+    DuplicatedHotplugRegion,
     OutOfSpace,
     Mapping(FromRangesError),
+}
+
+/// Where memory the guest plugs in while it runs goes. Unlike the shared memory
+/// windows, it is guest memory, which devices can reach.
+#[derive(Clone)]
+pub struct HotplugRegion {
+    pub guest_addr: GuestAddress,
+    pub size: usize,
 }
 
 pub struct ShmManager {
@@ -22,9 +31,14 @@ pub struct ShmManager {
     page_size: usize,
     fs_regions: BTreeMap<usize, Arc<GuestRegionMmap>>,
     gpu_region: Option<Arc<GuestRegionMmap>>,
+    hotplug_region: Option<HotplugRegion>,
     #[cfg(feature = "vhost-user")]
     vhost_user_regions: BTreeMap<usize, Arc<GuestRegionMmap>>,
 }
+
+/// What a hotpluggable memory region's start and size are aligned to: Linux
+/// adds hotplugged memory 128 MiB at a time.
+const HOTPLUG_REGION_ALIGN: u64 = 128 << 20;
 
 impl ShmManager {
     pub fn new(info: &ArchMemoryInfo) -> ShmManager {
@@ -33,6 +47,7 @@ impl ShmManager {
             page_size: info.page_size,
             fs_regions: BTreeMap::new(),
             gpu_region: None,
+            hotplug_region: None,
             #[cfg(feature = "vhost-user")]
             vhost_user_regions: BTreeMap::new(),
         }
@@ -79,6 +94,32 @@ impl ShmManager {
         Ok(Arc::new(region))
     }
 
+    pub fn hotplug_region(&self) -> Option<&HotplugRegion> {
+        self.hotplug_region.as_ref()
+    }
+
+    /// Reserves a region for memory the guest plugs in while it runs.
+    pub fn create_hotplug_region(&mut self, size: usize) -> Result<(), Error> {
+        if self.hotplug_region.is_some() {
+            return Err(Error::DuplicatedHotplugRegion);
+        }
+        let guest_addr = self
+            .next_guest_addr
+            .checked_next_multiple_of(HOTPLUG_REGION_ALIGN)
+            .ok_or(Error::OutOfSpace)?;
+        let size = size
+            .checked_next_multiple_of(HOTPLUG_REGION_ALIGN as usize)
+            .ok_or(Error::OutOfSpace)?;
+        self.next_guest_addr = guest_addr
+            .checked_add(size as u64)
+            .ok_or(Error::OutOfSpace)?;
+        self.hotplug_region = Some(HotplugRegion {
+            guest_addr: GuestAddress(guest_addr),
+            size,
+        });
+        Ok(())
+    }
+
     #[cfg(any(feature = "gpu", feature = "vhost-user"))]
     pub fn create_gpu_region(&mut self, size: usize) -> Result<(), Error> {
         if self.gpu_region.is_some() {
@@ -112,5 +153,25 @@ mod tests {
 
         assert!(matches!(shm.create_region(1), Err(Error::OutOfSpace)));
         assert_eq!(shm.next_guest_addr, info.shm_start_addr);
+    }
+
+    #[test]
+    fn a_hotplug_region_is_aligned_and_is_the_only_one() {
+        let info = ArchMemoryInfo {
+            shm_start_addr: 0x1_0000_1000,
+            page_size: 0x1000,
+            ..Default::default()
+        };
+        let mut shm = ShmManager::new(&info);
+        shm.create_hotplug_region(1 << 20).unwrap();
+
+        let region = shm.hotplug_region().unwrap();
+        assert_eq!(region.guest_addr, GuestAddress(0x1_0800_0000));
+        assert_eq!(region.size, 128 << 20);
+        assert_eq!(shm.next_guest_addr, 0x1_1000_0000);
+        assert!(matches!(
+            shm.create_hotplug_region(1),
+            Err(Error::DuplicatedHotplugRegion)
+        ));
     }
 }

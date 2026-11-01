@@ -56,6 +56,8 @@ use polly::event_manager::{EventManager, Subscriber};
 use vm_memory::GuestMemoryMmap;
 #[cfg(any(feature = "gpu", not(any(feature = "tee", feature = "aws-nitro"))))]
 use vm_memory::GuestRegionMmap;
+#[cfg(all(target_os = "linux", not(feature = "tee")))]
+use vm_memory::{Address, GuestMemoryBackend};
 
 use super::error::ConfigurationError;
 use super::export_bitflags;
@@ -77,6 +79,9 @@ pub struct DeviceRequirements {
     /// GPU shared memory size, if this is a GPU device.
     #[cfg(any(feature = "gpu", feature = "vhost-user"))]
     pub gpu_shm: Option<usize>,
+    /// Size of the region of hotpluggable memory needed, if this is a
+    /// virtio-mem device.
+    pub hotplug_mem: Option<usize>,
     /// Whether this device needs process-shareable memory (vhost-user).
     pub process_shareable_memory: bool,
     /// Supplies the guest RTC, suppressing any legacy or implicit RTC.
@@ -240,6 +245,24 @@ impl<'ctx, 'vmm> AttachContext<'ctx, 'vmm> {
     #[cfg(any(feature = "gpu", feature = "vhost-user"))]
     pub fn gpu_shm_mapping(&self) -> Option<&Arc<GuestRegionMmap>> {
         self.vmm.shm_manager.gpu_region()
+    }
+
+    /// The resolved region of hotpluggable memory, if a region was allocated
+    /// based on [`DeviceRequirements::hotplug_mem`].
+    #[cfg(all(target_os = "linux", not(feature = "tee")))]
+    pub fn resolved_hotplug_region(&self) -> Option<ResolvedShmRegion> {
+        self.vmm.shm_manager.hotplug_region().map(|r| {
+            let host_addr = self
+                .vmm
+                .guest_memory
+                .get_host_address(r.guest_addr)
+                .expect("hotplug region host address");
+            ResolvedShmRegion {
+                host_addr: host_addr as u64,
+                guest_addr: r.guest_addr.raw_value(),
+                size: r.size,
+            }
+        })
     }
 
     /// The index of the current device within its device manager.
