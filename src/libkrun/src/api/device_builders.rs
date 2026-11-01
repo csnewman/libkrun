@@ -2118,6 +2118,7 @@ export_bitflags! {
 #[cfg(feature = "gpu")]
 struct GpuAttachArgs {
     backend_config: GpuBackendConfig,
+    blob_alignment: bool,
     #[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
     export_table: Option<devices::virtio::fs::ExportTable>,
 }
@@ -2141,7 +2142,7 @@ fn attach_gpu(backend: impl DisplayBackend + 'static) -> AttachGpu {
                 "the built-in GPU requires BASIC_FRAMEBUFFER for display output",
             ));
         }
-        let gpu = devices::virtio::Gpu::new(
+        let mut gpu = devices::virtio::Gpu::new(
             args.backend_config,
             num_scanouts,
             backend,
@@ -2151,6 +2152,9 @@ fn attach_gpu(backend: impl DisplayBackend + 'static) -> AttachGpu {
         .map_err(|e| {
             ConfigurationError::Internal(format!("cannot create the GPU device: {e:?}").into())
         })?;
+        if !args.blob_alignment {
+            gpu.withhold_blob_alignment();
+        }
 
         let inner = Arc::new(Mutex::new(gpu));
 
@@ -2173,6 +2177,7 @@ pub struct GpuDevice {
     backend_config: GpuBackendConfig,
     attach: AttachGpu,
     shm_size: usize,
+    blob_alignment: bool,
     #[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
     export_table: Option<devices::virtio::fs::ExportTable>,
 }
@@ -2223,6 +2228,7 @@ impl GpuDevice {
             backend_config: GpuBackendConfig::new(capsets.bits()),
             attach: attach_gpu(NoopDisplayBackend),
             shm_size: Self::DEFAULT_SHM_SIZE,
+            blob_alignment: true,
             #[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
             export_table: None,
         })
@@ -2355,6 +2361,15 @@ impl GpuDevice {
                 )
             })
     }
+
+    /// Whether to offer the guest `VIRTIO_GPU_F_BLOB_ALIGNMENT`, asking it
+    /// to size blobs in host pages, which is the default. A guest whose pages
+    /// are as large as the host's doesn't need it, and Mesa's Venus driver
+    /// before 26.2 doesn't size its blobs to it, so it can't create an
+    /// instance when the feature is offered.
+    pub fn set_blob_alignment(&mut self, enable: bool) {
+        self.blob_alignment = enable;
+    }
 }
 
 #[cfg(feature = "gpu")]
@@ -2380,6 +2395,7 @@ impl<'vmm> AttachDevice<'vmm> for GpuDevice {
             ctx,
             GpuAttachArgs {
                 backend_config: self.backend_config,
+                blob_alignment: self.blob_alignment,
                 #[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
                 export_table: self.export_table,
             },
