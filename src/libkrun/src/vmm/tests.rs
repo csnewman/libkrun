@@ -88,6 +88,7 @@ fn check_terminal_responses(test_name: &str, control: VmCtl) {
         ram_in_blocks: false,
         intc: devices::legacy::DummyIrqChip::new().into(),
         vcpu_mpidrs: Vec::new(),
+        shared_memory: Vec::new(),
     };
 
     match control {
