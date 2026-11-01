@@ -142,4 +142,4 @@ Building the `VmmBuilder` produces a `Vmm` instance:
 - **Snapshots**. `VmmHandle::snapshot(dir)` (`krun_vmm_handle_snapshot` in C) pauses the VM and writes its memory, vCPUs and devices into a directory.
   The VM stays paused until `resume()` is called.
   `VmmBuilder::restore(dir)` (`krun_vmm_builder_restore` in C) starts a VM from that directory. Give it the vCPUs, memory, payload and devices of the original, with the devices in the same order. They may use other file descriptors and sockets.
-  Snapshots are supported on x86_64 and aarch64 Linux, with the exceptions that apply to pause. A device that cannot be paused, such as virtio-fs, makes the call fail.
+  Snapshots are supported on x86_64 and aarch64 Linux and on macOS, with the exceptions that apply to pause. A device that cannot be paused, such as virtio-fs, makes the call fail.

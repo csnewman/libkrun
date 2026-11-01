@@ -5,7 +5,7 @@ use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::Duration;
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -16,7 +16,7 @@ use crate::vmm::resources::SerialConsoleConfig;
 use crate::vmm::resources::VmResources;
 use crate::vmm::vmm_config::machine_config::{VmConfig, VmConfigError};
 use crate::vmm::{FC_EXIT_CODE_GENERIC_ERROR, Vmm as InnerVmm};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crossbeam_channel::RecvTimeoutError;
 use crossbeam_channel::unbounded;
 use polly::event_manager::EventManager;
@@ -276,13 +276,13 @@ impl<'vmm> VmmBuilder<'vmm> {
     /// The VM must be configured as the one the snapshot was taken of: the
     /// same vCPUs, memory and payload, and the same devices in the same order.
     /// Its devices may use other file descriptors and sockets. Supported on
-    /// Linux.
+    /// Linux and macOS.
     #[cfg_attr(feature = "ffi", ffier(returns_self))]
     pub fn restore(&mut self, dir: &Path) -> Result<&mut Self, ConfigurationError> {
-        if !cfg!(target_os = "linux") {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(ConfigurationError::invalid_arg(
                 "dir",
-                "restoring a snapshot is only supported on Linux",
+                "restoring a snapshot is only supported on Linux and macOS",
             ));
         }
         self.restore = Some(dir.to_path_buf());
@@ -321,7 +321,7 @@ pub struct Vmm<'vmm> {
 }
 
 /// How often a caller waiting for a snapshot checks that the VM still runs.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const SNAPSHOT_POLL: Duration = Duration::from_millis(100);
 
 struct ControlConnection(Arc<Mutex<bool>>);
@@ -421,12 +421,13 @@ impl VmmHandle {
     /// Pause the VM and write a snapshot of it into the directory `dir`, which
     /// [`VmmBuilder::restore`] starts a VM from. The VM stays paused:
     /// [`VmmHandle::resume`] carries on from where it was. Must not be called
-    /// from the thread running [`Vmm::run_and_exit`]. Supported on Linux.
+    /// from the thread running [`Vmm::run_and_exit`]. Supported on Linux and
+    /// macOS.
     ///
     /// Returns [`VmControlError::Unsupported`] elsewhere, and where
     /// [`VmmHandle::pause`] does.
     pub fn snapshot(&self, dir: &Path) -> Result<(), VmControlError> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let (done, result) = crossbeam_channel::bounded(1);
             {
@@ -459,13 +460,13 @@ impl VmmHandle {
                 VmControlError::Internal(format!("cannot snapshot the VM: {e}").into())
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
         {
             let _connection = self.lock_connection()?;
             let _ = dir;
             Err(VmControlError::unsupported(
                 "snapshot",
-                "snapshots are only supported on Linux",
+                "snapshots are only supported on Linux and macOS",
             ))
         }
     }
@@ -770,7 +771,7 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
     #[cfg(not(target_os = "linux"))]
     let _ = builder_cfg.transparent_huge_pages;
     vm_resources.acpi_enabled = builder_cfg.acpi;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         vm_resources.restore_from = builder_cfg.restore;
     }
@@ -840,6 +841,13 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
         })?;
     } else {
         let _ = receiver;
+    }
+
+    #[cfg(target_os = "macos")]
+    if vm_resources.restore_from.is_some() {
+        crate::vmm::builder::resume_restored(&inner).map_err(|e| {
+            ConfigurationError::Internal(format!("cannot restore the VM: {e}").into())
+        })?;
     }
 
     Ok(Vmm {
