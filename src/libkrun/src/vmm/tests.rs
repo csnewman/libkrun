@@ -86,11 +86,14 @@ fn check_terminal_responses(test_name: &str, control: VmCtl) {
         paused: resume,
         paused_at: unsafe { hvf::mach_absolute_time() },
         ram_in_blocks: false,
+        intc: devices::legacy::DummyIrqChip::new().into(),
+        vcpu_mpidrs: Vec::new(),
     };
 
     match control {
         VmCtl::Pause => vmm.pause().unwrap(),
         VmCtl::Resume => vmm.resume().unwrap(),
+        VmCtl::Snapshot(..) => unreachable!("only pause and resume are tried"),
     }
     panic!("VM control returned after a terminal vCPU response");
 }
