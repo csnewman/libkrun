@@ -45,7 +45,7 @@ pub use devices::virtio::fs::{CachePolicy, PermissionSemantics};
 use devices::virtio::gpu::GpuBackendConfig;
 #[cfg(all(feature = "gpu", target_os = "linux"))]
 use devices::virtio::gpu::GpuError;
-#[cfg(all(target_os = "linux", not(feature = "tee")))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(feature = "tee")))]
 use devices::virtio::mem;
 use devices::virtio::{PortDescription, VirtioDevice, VirtioShmRegion, VmmExitObserver, port_io};
 #[cfg(any(feature = "gpu", feature = "vhost-user"))]
@@ -58,7 +58,7 @@ use polly::event_manager::{EventManager, Subscriber};
 use vm_memory::GuestMemoryMmap;
 #[cfg(any(feature = "gpu", not(any(feature = "tee", feature = "aws-nitro"))))]
 use vm_memory::GuestRegionMmap;
-#[cfg(all(target_os = "linux", not(feature = "tee")))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(feature = "tee")))]
 use vm_memory::{Address, GuestMemoryBackend};
 
 use super::error::ConfigurationError;
@@ -251,7 +251,7 @@ impl<'ctx, 'vmm> AttachContext<'ctx, 'vmm> {
 
     /// The resolved region of hotpluggable memory, if a region was allocated
     /// based on [`DeviceRequirements::hotplug_mem`].
-    #[cfg(all(target_os = "linux", not(feature = "tee")))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(feature = "tee")))]
     pub fn resolved_hotplug_region(&self) -> Option<ResolvedShmRegion> {
         self.vmm.shm_manager.hotplug_region().map(|r| {
             let host_addr = self
@@ -1645,18 +1645,21 @@ impl<'vmm> AttachDevice<'vmm> for RtcDevice {
 /// until [`MemDeviceHandle::set_requested_mib`] asks it to plug some in.
 ///
 /// The guest kernel must have a virtio-mem driver.
-#[cfg(all(target_os = "linux", not(feature = "tee")))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(feature = "tee")))]
 pub struct MemDevice {
     inner: Arc<Mutex<devices::virtio::Mem>>,
 }
 
 #[cfg_attr(
     feature = "ffi",
-    ffier::export(send, cfg = "all(target_os = \"linux\", not(feature = \"tee\"))")
+    ffier::export(
+        send,
+        cfg = "all(any(target_os = \"linux\", target_os = \"macos\"), not(feature = \"tee\"))"
+    )
 )]
 #[cfg_attr(
     not(feature = "ffi"),
-    cfg(all(target_os = "linux", not(feature = "tee")))
+    cfg(all(any(target_os = "linux", target_os = "macos"), not(feature = "tee")))
 )]
 impl MemDevice {
     /// A device that can give the guest up to `region_mib` MiB of memory on
@@ -1687,16 +1690,18 @@ impl MemDevice {
     }
 }
 
-#[cfg(all(target_os = "linux", not(feature = "tee")))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(feature = "tee")))]
 impl sealed::Device for MemDevice {}
 
 #[cfg_attr(
     feature = "ffi",
-    ffier::export(cfg = "all(target_os = \"linux\", not(feature = \"tee\"))")
+    ffier::export(
+        cfg = "all(any(target_os = \"linux\", target_os = \"macos\"), not(feature = \"tee\"))"
+    )
 )]
 #[cfg_attr(
     not(feature = "ffi"),
-    cfg(all(target_os = "linux", not(feature = "tee")))
+    cfg(all(any(target_os = "linux", target_os = "macos"), not(feature = "tee")))
 )]
 impl<'vmm> AttachDevice<'vmm> for MemDevice {
     #[cfg_attr(feature = "ffi", ffier(skip))]
@@ -1715,10 +1720,12 @@ impl<'vmm> AttachDevice<'vmm> for MemDevice {
         let region = ctx.resolved_hotplug_region().ok_or_else(|| {
             ConfigurationError::Internal("the memory device has no hotplug region".into())
         })?;
-        self.inner
-            .lock()
-            .unwrap()
-            .set_region(region.guest_addr, region.host_addr as usize);
+        {
+            let mut mem = self.inner.lock().unwrap();
+            mem.set_region(region.guest_addr, region.host_addr as usize);
+            #[cfg(target_os = "macos")]
+            mem.set_map_sender(ctx.map_sender().expect("macOS requires map_sender"));
+        }
         ctx.subscribe_events(self.inner.clone())?;
         ctx.register(self.inner)
     }
@@ -1726,7 +1733,7 @@ impl<'vmm> AttachDevice<'vmm> for MemDevice {
 
 /// Changes how much of a [`MemDevice`]'s region the guest has, from any
 /// thread, while the VM runs.
-#[cfg(all(target_os = "linux", not(feature = "tee")))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(feature = "tee")))]
 #[derive(Clone)]
 pub struct MemDeviceHandle {
     inner: Arc<Mutex<devices::virtio::Mem>>,
@@ -1734,11 +1741,14 @@ pub struct MemDeviceHandle {
 
 #[cfg_attr(
     feature = "ffi",
-    ffier::export(send, cfg = "all(target_os = \"linux\", not(feature = \"tee\"))")
+    ffier::export(
+        send,
+        cfg = "all(any(target_os = \"linux\", target_os = \"macos\"), not(feature = \"tee\"))"
+    )
 )]
 #[cfg_attr(
     not(feature = "ffi"),
-    cfg(all(target_os = "linux", not(feature = "tee")))
+    cfg(all(any(target_os = "linux", target_os = "macos"), not(feature = "tee")))
 )]
 impl MemDeviceHandle {
     /// Asks the guest to plug in or unplug memory until it has `mib` MiB of

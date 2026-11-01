@@ -1027,7 +1027,7 @@ void krun_rtc_device_destroy(KrunRtcDevice handle);
 typedef void (*krun_rtc_device_destroy_fn)(KrunRtcDevice handle);
 #endif
 
-#if ((defined(__linux__) && !defined(__ANDROID__)) && !(defined(KRUN_CFG_FEATURE_TEE)))
+#if (((defined(__linux__) && !defined(__ANDROID__)) || (defined(__APPLE__) && TARGET_OS_OSX)) && !(defined(KRUN_CFG_FEATURE_TEE)))
 /* ========================================================================
  * MemDevice
  * ======================================================================== */
