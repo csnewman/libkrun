@@ -751,7 +751,7 @@ typedef KrunRtcDevice (*krun_rtc_device_new_fn)(KrunError* err_out);
 void krun_rtc_device_destroy(KrunRtcDevice handle);
 typedef void (*krun_rtc_device_destroy_fn)(KrunRtcDevice handle);
 #endif
-#if ((defined(__linux__) && !defined(__ANDROID__)) && !(defined(KRUN_CFG_FEATURE_TEE)))
+#if (((defined(__linux__) && !defined(__ANDROID__)) || (defined(__APPLE__) && TARGET_OS_OSX)) && !(defined(KRUN_CFG_FEATURE_TEE)))
 
 /* MemDevice --------------------------------------------------------- */
 
@@ -771,7 +771,7 @@ typedef KrunMemDeviceHandle (*krun_mem_device_handle_fn)(KrunMemDevice handle);
 void krun_mem_device_destroy(KrunMemDevice handle);
 typedef void (*krun_mem_device_destroy_fn)(KrunMemDevice handle);
 #endif
-#if ((defined(__linux__) && !defined(__ANDROID__)) && !(defined(KRUN_CFG_FEATURE_TEE)))
+#if (((defined(__linux__) && !defined(__ANDROID__)) || (defined(__APPLE__) && TARGET_OS_OSX)) && !(defined(KRUN_CFG_FEATURE_TEE)))
 
 /* MemDeviceHandle --------------------------------------------------- */
 
@@ -1148,7 +1148,7 @@ typedef void (*krun_pci_device_manager_add_fn)(KrunPciDeviceManager handle, Krun
 #endif
 #if (defined(__linux__) && !defined(__ANDROID__))
 #endif
-#if ((defined(__linux__) && !defined(__ANDROID__)) && !(defined(KRUN_CFG_FEATURE_TEE)))
+#if (((defined(__linux__) && !defined(__ANDROID__)) || (defined(__APPLE__) && TARGET_OS_OSX)) && !(defined(KRUN_CFG_FEATURE_TEE)))
 #endif
 #if !((defined(KRUN_CFG_FEATURE_TEE) || defined(KRUN_CFG_FEATURE_AWS_NITRO)))
 #endif
