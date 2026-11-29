@@ -19,7 +19,6 @@ use devices::pci::{
 use devices::virtio::{
     CreatePciTransportError, VIRTIO_PCI_BAR0_SIZE, VirtioDevice, VirtioPciTransport,
 };
-#[cfg(target_arch = "x86_64")]
 use kvm_bindings::kvm_msi;
 use kvm_ioctls::{IoEventAddress, NoDatamatch, VmFd};
 use utils::eventfd::EventFd;
@@ -35,6 +34,8 @@ pub enum Error {
     CreateTransport(CreatePciTransportError),
     IrqsExhausted,
     PciRoot(PciRootError),
+    #[cfg(target_arch = "aarch64")]
+    CreateIts(kvm_ioctls::Error),
 }
 
 impl Display for Error {
@@ -44,6 +45,8 @@ impl Display for Error {
             Self::CreateTransport(err) => write!(f, "failed to create virtio-pci transport: {err}"),
             Self::IrqsExhausted => write!(f, "no more GSIs are available for PCI INTx"),
             Self::PciRoot(err) => write!(f, "failed to register PCI function: {err}"),
+            #[cfg(target_arch = "aarch64")]
+            Self::CreateIts(err) => write!(f, "failed to create the GIC ITS: {err}"),
         }
     }
 }
@@ -58,7 +61,9 @@ pub use arch::x86_64::PciFunctionInfo;
 pub use devices::fdt::PciFdtFunction as PciFunctionInfo;
 
 #[cfg(target_arch = "aarch64")]
-use arch::aarch64::layout::{PCI_BAR_END, PCI_BAR_START, PCI_ECAM_SIZE, PCI_ECAM_START};
+use arch::aarch64::layout::{
+    GIC_ITS_SIZE, GIC_ITS_START, PCI_BAR_END, PCI_BAR_START, PCI_ECAM_SIZE, PCI_ECAM_START,
+};
 #[cfg(target_arch = "x86_64")]
 use arch::x86_64::layout::{PCI_BAR_END, PCI_BAR_START, PCI_ECAM_SIZE, PCI_ECAM_START};
 #[cfg(target_arch = "aarch64")]
@@ -70,6 +75,9 @@ pub struct PciHostManager {
     next_device: u8,
     irqs: IrqAllocator,
     functions: Vec<PciFunctionInfo>,
+    /// The GIC ITS, through which functions added after it send MSIs.
+    #[cfg(target_arch = "aarch64")]
+    its: Option<kvm_ioctls::DeviceFd>,
 }
 
 struct KvmPciIntxLine {
@@ -94,18 +102,25 @@ impl PciIntxLine for KvmPciIntxLine {
 
 /// Delivers a function's MSI-X messages with KVM_SIGNAL_MSI, so the guest
 /// takes each interrupt without reading the ISR.
-#[cfg(target_arch = "x86_64")]
 struct KvmPciMsiSender {
     vm: Arc<VmFd>,
+    /// The function's device ID for a GIC ITS, which tells functions apart
+    /// by it: its requester ID.
+    devid: Option<u32>,
 }
 
-#[cfg(target_arch = "x86_64")]
 impl PciMsiSender for KvmPciMsiSender {
     fn send(&self, address: u64, data: u32) -> io::Result<()> {
         let msi = kvm_msi {
             address_lo: address as u32,
             address_hi: (address >> u32::BITS) as u32,
             data,
+            flags: if self.devid.is_some() {
+                kvm_bindings::KVM_MSI_VALID_DEVID
+            } else {
+                0
+            },
+            devid: self.devid.unwrap_or(0),
             ..Default::default()
         };
         // Zero is a message the guest blocked, which it asked for.
@@ -150,7 +165,38 @@ impl PciHostManager {
             next_device: 1,
             irqs,
             functions: Vec::new(),
+            #[cfg(target_arch = "aarch64")]
+            its: None,
         }
+    }
+
+    /// Creates the GIC ITS, through which the functions added after it
+    /// send their MSIs. The GIC must be a GICv3, created before.
+    #[cfg(target_arch = "aarch64")]
+    pub fn enable_its(&mut self, vm: &VmFd) -> Result<()> {
+        let mut device = kvm_bindings::kvm_create_device {
+            type_: kvm_bindings::kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_ITS,
+            fd: 0,
+            flags: 0,
+        };
+        let its = vm.create_device(&mut device).map_err(Error::CreateIts)?;
+        let addr = GIC_ITS_START;
+        its.set_device_attr(&kvm_bindings::kvm_device_attr {
+            group: kvm_bindings::KVM_DEV_ARM_VGIC_GRP_ADDR,
+            attr: u64::from(kvm_bindings::KVM_VGIC_ITS_ADDR_TYPE),
+            addr: &addr as *const u64 as u64,
+            flags: 0,
+        })
+        .map_err(Error::CreateIts)?;
+        its.set_device_attr(&kvm_bindings::kvm_device_attr {
+            group: kvm_bindings::KVM_DEV_ARM_VGIC_GRP_CTRL,
+            attr: u64::from(kvm_bindings::KVM_DEV_ARM_VGIC_CTRL_INIT),
+            addr: 0,
+            flags: 0,
+        })
+        .map_err(Error::CreateIts)?;
+        self.its = Some(its);
+        Ok(())
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -199,11 +245,19 @@ impl PciHostManager {
             gsi: irq,
         });
         #[cfg(target_arch = "x86_64")]
-        let msi_sender: Option<Arc<dyn PciMsiSender>> =
-            Some(Arc::new(KvmPciMsiSender { vm: vm.clone() }));
+        let msi_sender: Option<Arc<dyn PciMsiSender>> = Some(Arc::new(KvmPciMsiSender {
+            vm: vm.clone(),
+            devid: None,
+        }));
         // An MSI on aarch64 needs a GIC ITS to turn it into an interrupt.
         #[cfg(target_arch = "aarch64")]
-        let msi_sender = None;
+        let msi_sender = self.its.as_ref().map(|_| {
+            let sender: Arc<dyn PciMsiSender> = Arc::new(KvmPciMsiSender {
+                vm: vm.clone(),
+                devid: Some(u32::from(address.device) << 3 | u32::from(address.function)),
+            });
+            sender
+        });
         let mut transport = VirtioPciTransport::new(
             guest_memory,
             device,
@@ -247,6 +301,7 @@ impl PciHostManager {
             bar_base: PCI_BAR_START,
             bar_size: PCI_BAR_END - PCI_BAR_START,
             functions: self.functions.clone(),
+            its: self.its.as_ref().map(|_| (GIC_ITS_START, GIC_ITS_SIZE)),
         }
     }
 
@@ -267,6 +322,8 @@ mod tests {
     use super::*;
     #[cfg(target_arch = "x86_64")]
     use crate::vmm::device_manager::mmio::MMIODeviceManager;
+    #[cfg(target_arch = "aarch64")]
+    use devices::legacy::KvmGicV3;
     #[cfg(target_arch = "x86_64")]
     use devices::legacy::{DummyIrqChip, KvmIoapic};
     #[cfg(target_arch = "x86_64")]
@@ -377,6 +434,28 @@ mod tests {
         assert_eq!(fourth.gsi, arch::IRQ_RTC_CMOS + 2);
     }
 
+    /// The capability IDs of function 0 of `device`, read through ECAM.
+    fn capability_ids(bus: &Bus, device: u8) -> Vec<u8> {
+        let config = |offset: u64| {
+            let mut byte = [0u8];
+            assert!(bus.read(
+                0,
+                PCI_ECAM_START + (u64::from(device) << 15) + offset,
+                &mut byte
+            ));
+            byte[0]
+        };
+        let mut at = config(0x34);
+        let mut ids = Vec::new();
+        while at != 0 && ids.len() < 16 {
+            ids.push(config(u64::from(at)));
+            at = config(u64::from(at) + 1);
+        }
+        ids
+    }
+
+    const PCI_CAP_ID_MSIX: u8 = 0x11;
+
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn test_pci_functions_offer_msix() {
@@ -393,23 +472,45 @@ mod tests {
             .register_virtio_device(vm.fd_shared(), guest_mem, dummy_device())
             .unwrap();
 
-        // Walk the function's capability list through ECAM.
-        let config = |offset: u64| {
-            let mut byte = [0u8];
-            let address = PCI_ECAM_START
-                + (u64::from(info.device) << 15)
-                + (u64::from(info.function) << 12)
-                + offset;
-            assert!(bus.read(0, address, &mut byte));
-            byte[0]
-        };
-        let mut at = config(0x34);
-        let mut ids = Vec::new();
-        while at != 0 && ids.len() < 16 {
-            ids.push(config(u64::from(at)));
-            at = config(u64::from(at) + 1);
-        }
-        assert!(ids.contains(&0x11), "capabilities {ids:x?} have no MSI-X");
+        let ids = capability_ids(&bus, info.device);
+        assert!(
+            ids.contains(&PCI_CAP_ID_MSIX),
+            "capabilities {ids:x?} have no MSI-X"
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_pci_functions_offer_msix_only_with_an_its() {
+        let guest_mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0x0), 0x1000)]).unwrap();
+        let mut arch_mem_info = arch::ArchMemoryInfo::default();
+        let vm = builder::setup_vm(&guest_mem, &mut arch_mem_info, false).unwrap();
+        let _gic = KvmGicV3::new(vm.fd(), 1).unwrap();
+
+        let irqs = IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_MAX, arch::IRQ_RESERVED);
+        let mut pci = PciHostManager::new(irqs);
+        let mut bus = Bus::new();
+        pci.register_mmio(&mut bus).unwrap();
+
+        let before = pci
+            .register_virtio_device(vm.fd_shared(), guest_mem.clone(), dummy_device())
+            .unwrap();
+        pci.enable_its(vm.fd()).unwrap();
+        let after = pci
+            .register_virtio_device(vm.fd_shared(), guest_mem, dummy_device())
+            .unwrap();
+
+        let ids = capability_ids(&bus, before.device);
+        assert!(
+            !ids.contains(&PCI_CAP_ID_MSIX),
+            "MSI-X {ids:x?} with no ITS"
+        );
+        let ids = capability_ids(&bus, after.device);
+        assert!(
+            ids.contains(&PCI_CAP_ID_MSIX),
+            "capabilities {ids:x?} have no MSI-X"
+        );
+        assert_eq!(pci.fdt_info().its, Some((GIC_ITS_START, GIC_ITS_SIZE)));
     }
 
     #[test]

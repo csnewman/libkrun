@@ -1208,7 +1208,8 @@ pub fn build_microvm(
         ),
         all(target_arch = "aarch64", target_os = "linux")
     ))]
-    let pci_device_manager = if pci_enabled {
+    #[allow(unused_mut)]
+    let mut pci_device_manager = if pci_enabled {
         #[cfg(target_os = "linux")]
         let manager = device_manager::pci::PciHostManager::new(irq_allocator.clone());
         #[cfg(target_os = "windows")]
@@ -1365,6 +1366,14 @@ pub fn build_microvm(
             };
             Arc::new(Mutex::new(gic))
         };
+
+        // MSI-X goes through the GIC ITS. Without one (a GICv2 has none),
+        // PCI functions keep INTx.
+        if let Some(pci) = pci_device_manager.as_mut()
+            && let Err(e) = pci.enable_its(vm.fd())
+        {
+            warn!("PCI functions will use INTx: {e}");
+        }
 
         attach_legacy_devices(
             &vm,
