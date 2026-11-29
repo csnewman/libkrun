@@ -35,7 +35,7 @@ struct Interrupts {
 impl InterruptHandler for Interrupts {
     fn try_signal(&self, interrupt: InterruptType) -> std::result::Result<(), crate::Error> {
         match interrupt {
-            InterruptType::UsedQueue => self.used.fetch_add(1, Ordering::SeqCst),
+            InterruptType::UsedQueue(_) => self.used.fetch_add(1, Ordering::SeqCst),
             InterruptType::ConfigChange => self.config.fetch_add(1, Ordering::SeqCst),
         };
         Ok(())
