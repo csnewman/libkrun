@@ -513,8 +513,12 @@ impl Vmm {
     /// each in registration order.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn snapshottables(&self) -> std::result::Result<Snapshottables, String> {
+        #[allow(unused_mut)]
         let mut devices = self.mmio_device_manager.snapshottables().to_vec();
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         if let Some(pci) = &self.pci_device_manager {
             devices.extend_from_slice(pci.snapshottables());
         }
@@ -607,10 +611,14 @@ impl Vmm {
     /// ITS's when there is one.
     #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
     fn save_irqchip(&self) -> std::result::Result<Vec<u8>, String> {
+        // The ITS is the PCI functions', which only Linux has.
+        #[cfg(target_os = "linux")]
         let its = match &self.pci_device_manager {
             Some(pci) => pci.save_its()?,
             None => None,
         };
+        #[cfg(target_os = "macos")]
+        let its: Option<Vec<u8>> = None;
         let gic = self
             .intc
             .lock()
