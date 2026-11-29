@@ -16,8 +16,9 @@ use utils::eventfd::EventFd;
 use virtio_bindings::virtio_config::VIRTIO_F_VERSION_1;
 use vm_memory::{Address, GuestAddress, GuestMemoryMmap};
 
-use super::device::{InterruptHandler, InterruptType, VirtioTransportState};
+use super::device::{InterruptHandler, InterruptType, SavedTransport, VirtioTransportState};
 use super::{InterruptTransport, VirtioDevice, device_status};
+use crate::snapshot::{SavedState, Snapshottable};
 
 const PCI_VENDOR_ID_VIRTIO: u16 = 0x1af4;
 const PCI_DEVICE_ID_VIRTIO_MODERN: u16 = 0x1040;
@@ -550,6 +551,69 @@ impl PciInterrupt {
         if let Err(err) = self.update_intx_line(&state, was_asserted) {
             warn!("failed to update virtio-pci INTx disable state: {err}");
         }
+    }
+
+    /// The interrupt state for a snapshot: the ISR, whether INTx is
+    /// disabled, and MSI-X.
+    fn save(&self) -> (u8, bool, Option<SavedMsix>) {
+        let state = self.0.state.lock().unwrap();
+        let msix = state.msix.as_ref().map(|msix| SavedMsix {
+            enabled: msix.enabled,
+            function_masked: msix.function_masked,
+            table: msix
+                .table
+                .iter()
+                .map(|e| (e.address, e.data, e.masked, e.pending))
+                .collect(),
+            config_vector: msix.config_vector,
+            queue_vectors: msix.queue_vectors.clone(),
+        });
+        (state.isr, state.intx_disabled, msix)
+    }
+
+    /// Loads what [`PciInterrupt::save`] saved: INTx is asserted again if
+    /// it was, and vectors left pending are delivered if they can be.
+    fn restore(
+        &self,
+        isr: u8,
+        intx_disabled: bool,
+        saved: Option<&SavedMsix>,
+    ) -> Result<(), String> {
+        let mut state = self.0.state.lock().unwrap();
+        match (state.msix.as_mut(), saved) {
+            (Some(msix), Some(saved)) => {
+                if saved.table.len() != msix.table.len()
+                    || saved.queue_vectors.len() != msix.queue_vectors.len()
+                {
+                    return Err("MSI-X vector count".into());
+                }
+                msix.enabled = saved.enabled;
+                msix.function_masked = saved.function_masked;
+                for (entry, &(address, data, masked, pending)) in
+                    msix.table.iter_mut().zip(&saved.table)
+                {
+                    *entry = MsixTableEntry {
+                        address,
+                        data,
+                        masked,
+                        pending,
+                    };
+                }
+                msix.config_vector = saved.config_vector;
+                msix.queue_vectors.copy_from_slice(&saved.queue_vectors);
+                if let Err(err) = msix.deliver_pending() {
+                    warn!("failed to deliver pending virtio-pci MSI-X vectors on restore: {err}");
+                }
+            }
+            (None, None) => {}
+            _ => return Err("MSI-X offered in one and not the other".into()),
+        }
+        state.isr = isr;
+        state.intx_disabled = intx_disabled;
+        if let Err(err) = self.update_intx_line(&state, false) {
+            warn!("failed to assert virtio-pci INTx on restore: {err}");
+        }
+        Ok(())
     }
 
     fn signal(&self, interrupt: InterruptType) -> Result<(), crate::Error> {
@@ -1609,6 +1673,104 @@ impl PciFunction for VirtioPciTransport {
             return PciBarAccess::Unhandled;
         }
         self.write_bar_region(offset, data)
+    }
+}
+
+const PCI_SNAPSHOT_VERSION: u8 = 1;
+
+#[derive(bincode::Encode, bincode::Decode)]
+struct SavedPci {
+    transport: SavedTransport,
+    config: Vec<u8>,
+    bar_base: u32,
+    bar_probe: bool,
+    /// Each queue's `(size, enabled, notification_pending)`.
+    queues: Vec<(u16, bool, bool)>,
+    isr: u8,
+    intx_disabled: bool,
+    msix: Option<SavedMsix>,
+}
+
+#[derive(bincode::Encode, bincode::Decode)]
+struct SavedMsix {
+    enabled: bool,
+    function_masked: bool,
+    /// Each vector's `(address, data, masked, pending)`.
+    table: Vec<(u64, u32, bool, bool)>,
+    config_vector: u16,
+    queue_vectors: Vec<u16>,
+}
+
+impl Snapshottable for VirtioPciTransport {
+    fn pause(&mut self) -> Result<(), crate::Error> {
+        self.state.pause()
+    }
+
+    fn save(&self) -> Result<SavedState, crate::Error> {
+        let (isr, intx_disabled, msix) = self.interrupt.save();
+        let saved = SavedPci {
+            transport: self.state.save()?,
+            config: self.config.0.to_vec(),
+            bar_base: self.bar_base,
+            bar_probe: self.bar_probe,
+            queues: self
+                .queue_registers
+                .iter()
+                .map(|q| (q.size, q.enabled, q.notification_pending))
+                .collect(),
+            isr,
+            intx_disabled,
+            msix,
+        };
+        let bytes = bincode::encode_to_vec(&saved, bincode::config::standard())
+            .map_err(|e| crate::Error::Snapshot(e.to_string()))?;
+        Ok(SavedState {
+            version: PCI_SNAPSHOT_VERSION,
+            bytes,
+        })
+    }
+
+    fn restore(&mut self, state: &SavedState) -> Result<(), crate::Error> {
+        let err = |e: &str| crate::Error::Snapshot(format!("virtio-pci: {e}"));
+        if state.version != PCI_SNAPSHOT_VERSION {
+            return Err(err(&format!("unsupported state version {}", state.version)));
+        }
+        let (saved, _): (SavedPci, _) =
+            bincode::decode_from_slice(&state.bytes, bincode::config::standard())
+                .map_err(|e| err(&e.to_string()))?;
+        if saved.config.len() != PCI_CONFIG_SIZE {
+            return Err(err("configuration space size"));
+        }
+        if saved.queues.len() != self.queue_registers.len() {
+            return Err(err("queue count"));
+        }
+        self.state.restore(&saved.transport)?;
+        self.config.0.copy_from_slice(&saved.config);
+        self.bar_base = saved.bar_base;
+        self.bar_probe = saved.bar_probe;
+        for (registers, &(size, enabled, notification_pending)) in
+            self.queue_registers.iter_mut().zip(&saved.queues)
+        {
+            registers.size = size;
+            registers.enabled = enabled;
+            registers.notification_pending = notification_pending;
+        }
+        let command = self
+            .config
+            .read_u16(pci_config::COMMAND)
+            .expect("PCI command register fits in configuration space");
+        self.bus_master_enabled
+            .store(command & PCI_COMMAND_MASTER != 0, Ordering::Release);
+
+        self.interrupt
+            .restore(saved.isr, saved.intx_disabled, saved.msix.as_ref())
+            .map_err(|e| err(&e))?;
+        self.update_queue_notifications();
+        Ok(())
+    }
+
+    fn resume(&mut self) -> Result<(), crate::Error> {
+        self.state.resume(self.device_interrupt.clone())
     }
 }
 
