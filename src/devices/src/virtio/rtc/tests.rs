@@ -45,7 +45,7 @@ struct Interrupts(AtomicUsize);
 
 impl InterruptHandler for Interrupts {
     fn try_signal(&self, interrupt: InterruptType) -> std::result::Result<(), crate::Error> {
-        if let InterruptType::UsedQueue = interrupt {
+        if let InterruptType::UsedQueue(_) = interrupt {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
         Ok(())
