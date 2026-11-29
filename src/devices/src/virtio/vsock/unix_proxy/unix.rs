@@ -417,12 +417,10 @@ pub(crate) fn new_acceptor_proxy(
         path: path.to_path_buf(),
         identity: (metadata.dev(), metadata.ino()),
     };
-    listen(
-        &proxy.fd,
-        Backlog::new(5)
-            .map_err(|e| ProxyError::CreatingSocket(std::io::Error::from_raw_os_error(e as i32)))?,
-    )
-    .map_err(|e| ProxyError::CreatingSocket(std::io::Error::from_raw_os_error(e as i32)))?;
+    // The muxer accepts one connection per event, so a burst of clients
+    // waits in the backlog; any that overflow it are refused outright.
+    listen(&proxy.fd, Backlog::MAXCONN)
+        .map_err(|e| ProxyError::CreatingSocket(std::io::Error::from_raw_os_error(e as i32)))?;
     Ok(proxy)
 }
 
@@ -662,5 +660,22 @@ mod tests {
         drop(clients);
         drop(listener);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn acceptor_holds_a_burst_of_connections() {
+        let path = socket_path("burst");
+        let _acceptor = new_acceptor_proxy(1, &path, 1024).unwrap();
+        let addr = UnixAddr::new(&path).unwrap();
+
+        // Non-blocking, so one the backlog has no room for is refused at
+        // once rather than waiting.
+        let clients: Vec<_> = (0..64).map(|i| create_socket(i).unwrap()).collect();
+        let refused: Vec<Errno> = clients
+            .iter()
+            .filter_map(|fd| connect(fd.as_raw_fd(), &addr).err())
+            .collect();
+
+        assert!(refused.is_empty(), "refused: {refused:?}");
     }
 }
