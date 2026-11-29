@@ -435,6 +435,12 @@ impl VirtioDevice for Block {
         &self.queue_config
     }
 
+    /// Each queue's worker signals that queue alone, so a device of several
+    /// queues gives each an interrupt of its own.
+    fn signals_each_queue(&self) -> bool {
+        self.queue_config.len() > 1
+    }
+
     fn config_len(&self) -> Option<u32> {
         Some(size_of::<VirtioBlkConfig>() as u32)
     }
@@ -509,7 +515,7 @@ impl VirtioDevice for Block {
             None
         };
 
-        for blk_q in queues {
+        for (index, blk_q) in queues.into_iter().enumerate() {
             let disk = match self.disk.take() {
                 Some(d) => d,
                 None => DiskProperties::new(
@@ -522,7 +528,9 @@ impl VirtioDevice for Block {
             let stopfd = EventFd::new(EFD_NONBLOCK).map_err(|_| ActivateError::BadActivate)?;
             let worker = BlockWorker::new(
                 blk_q,
-                interrupt.clone(),
+                // That queue's interrupt alone: the others' would find
+                // nothing new in their used rings.
+                interrupt.for_queue(index),
                 mem.clone(),
                 disk,
                 stopfd.try_clone().unwrap(),
