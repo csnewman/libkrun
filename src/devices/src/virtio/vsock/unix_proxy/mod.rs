@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::num::Wrapping;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -27,6 +27,8 @@ mod windows;
 #[cfg(windows)]
 use windows as sys;
 
+const SHUTDOWN_MASK: u32 = uapi::VSOCK_FLAGS_SHUTDOWN_RCV | uapi::VSOCK_FLAGS_SHUTDOWN_SEND;
+
 // Fields are marked pub(crate) so the OS submodules can access them
 pub struct UnixProxy {
     pub(crate) id: u64,
@@ -48,6 +50,8 @@ pub struct UnixProxy {
     pub(crate) push_cnt: Wrapping<u32>,
     pub(crate) rx_cnt: Wrapping<u32>,
     rx_starved: bool,
+    /// What the guest sent that the host socket has not taken yet.
+    pub(crate) unsent: VecDeque<u8>,
 }
 
 impl UnixProxy {
@@ -82,6 +86,7 @@ impl UnixProxy {
             push_cnt: Wrapping(0),
             rx_cnt: Wrapping(0),
             rx_starved: false,
+            unsent: VecDeque::new(),
         })
     }
 
@@ -117,6 +122,7 @@ impl UnixProxy {
             peer_fwd_cnt: Wrapping(0),
             push_cnt: Wrapping(0),
             path: Default::default(),
+            unsent: VecDeque::new(),
         }
     }
 
@@ -148,6 +154,38 @@ impl UnixProxy {
         self.local_port = pkt.dst_port();
         self.peer_port = pkt.src_port();
         sys::do_connect(self)
+    }
+
+    /// Ends a connection both sides have shut down.
+    pub(crate) fn close(&mut self) -> ProxyUpdate {
+        self.push_reset();
+        let mut update = sys::release(self);
+        self.status = ProxyStatus::Closed;
+        update.polling = Some((self.id, self.as_raw_fd(), EventSet::empty()));
+        update.signal_queue = true;
+        update
+    }
+
+    /// The socket events the connection waits for: the host's data while
+    /// the guest can take it, and room in the host socket while the guest's
+    /// data waits to be written.
+    pub(crate) fn interest(&self) -> EventSet {
+        let mut events = EventSet::empty();
+        if self.status == ProxyStatus::Connected
+            && !self.host_read_closed
+            && !self.rx_starved
+            && self.peer_shutdown != SHUTDOWN_MASK
+        {
+            events |= EventSet::IN;
+        }
+        if matches!(
+            self.status,
+            ProxyStatus::Connected | ProxyStatus::WaitingCreditUpdate
+        ) && !self.unsent.is_empty()
+        {
+            events |= EventSet::OUT;
+        }
+        events
     }
 
     pub(crate) fn peer_avail_credit(&self) -> usize {
@@ -311,7 +349,7 @@ impl Proxy for UnixProxy {
 
         self.status = ProxyStatus::Connected;
         ProxyUpdate {
-            polling: (!self.rx_starved).then(|| (self.id, self.as_raw_fd(), EventSet::IN)),
+            polling: (!self.rx_starved).then(|| (self.id, self.as_raw_fd(), self.interest())),
             ..Default::default()
         }
     }
@@ -329,8 +367,6 @@ impl Proxy for UnixProxy {
     }
 
     fn shutdown(&mut self, pkt: &VsockPacket) -> ProxyUpdate {
-        const SHUTDOWN_MASK: u32 = uapi::VSOCK_FLAGS_SHUTDOWN_RCV | uapi::VSOCK_FLAGS_SHUTDOWN_SEND;
-
         let shutdown = pkt.flags() & SHUTDOWN_MASK;
         if shutdown == 0 || self.peer_shutdown == SHUTDOWN_MASK {
             return ProxyUpdate::default();
@@ -343,12 +379,16 @@ impl Proxy for UnixProxy {
             return ProxyUpdate::default();
         }
 
-        self.push_reset();
-        let mut update = self.release();
-        self.status = ProxyStatus::Closed;
-        update.polling = Some((self.id, self.as_raw_fd(), EventSet::empty()));
-        update.signal_queue = true;
-        update
+        // The guest closed with data the host has not taken yet: the
+        // connection closes once the host has it all.
+        if !self.unsent.is_empty() {
+            return ProxyUpdate {
+                polling: Some((self.id, self.as_raw_fd(), self.interest())),
+                ..Default::default()
+            };
+        }
+
+        self.close()
     }
 
     fn release(&mut self) -> ProxyUpdate {
@@ -363,7 +403,7 @@ impl Proxy for UnixProxy {
         let was_starved = self.rx_starved;
         self.rx_starved = false;
         (was_starved && self.status == ProxyStatus::Connected)
-            .then(|| (self.id, self.as_raw_fd(), EventSet::IN))
+            .then(|| (self.id, self.as_raw_fd(), self.interest()))
     }
 }
 
