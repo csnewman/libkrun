@@ -45,7 +45,8 @@ impl DeviceQueue {
 
 #[derive(Clone, Copy)]
 pub(crate) enum InterruptType {
-    UsedQueue,
+    /// Used buffers, in the given queue or in any.
+    UsedQueue(Option<u16>),
     ConfigChange,
 }
 
@@ -54,19 +55,36 @@ pub(crate) trait InterruptHandler: Send + Sync {
 }
 
 #[derive(Clone)]
-pub struct InterruptTransport(Arc<dyn InterruptHandler>);
+pub struct InterruptTransport {
+    handler: Arc<dyn InterruptHandler>,
+    /// The queue whose used buffers this signals, if one alone.
+    queue: Option<u16>,
+}
 
 impl InterruptTransport {
     pub(crate) fn from_handler(handler: Arc<dyn InterruptHandler>) -> Self {
-        Self(handler)
+        Self {
+            handler,
+            queue: None,
+        }
+    }
+
+    /// The interrupt for queue `index` alone: on a transport that gives each
+    /// queue a vector of its own, its signal raises only that queue's.
+    pub fn for_queue(&self, index: usize) -> Self {
+        Self {
+            handler: self.handler.clone(),
+            queue: u16::try_from(index).ok(),
+        }
     }
 
     pub fn try_signal_used_queue(&self) -> Result<(), crate::Error> {
-        self.0.try_signal(InterruptType::UsedQueue)
+        self.handler
+            .try_signal(InterruptType::UsedQueue(self.queue))
     }
 
     pub fn try_signal_config_change(&self) -> Result<(), crate::Error> {
-        self.0.try_signal(InterruptType::ConfigChange)
+        self.handler.try_signal(InterruptType::ConfigChange)
     }
 
     pub fn signal_used_queue(&self) {
@@ -339,6 +357,14 @@ pub trait VirtioDevice: AsAny + Send {
     /// Returns the queue configuration for this device.
     /// The transport uses this to construct the queues during initialization and after reset.
     fn queue_config(&self) -> &[QueueConfig];
+
+    /// Whether the device signals each queue's used buffers through that
+    /// queue's [`InterruptTransport::for_queue`], so that each queue can have
+    /// an interrupt of its own. A device that signals the transport's own
+    /// interrupt shares one among its queues.
+    fn signals_each_queue(&self) -> bool {
+        false
+    }
 
     /// Returns the length of the device-specific configuration space when known.
     /// Transports that expose device config through a capability require a length.
