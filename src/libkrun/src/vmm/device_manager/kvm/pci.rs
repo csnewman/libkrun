@@ -9,12 +9,13 @@ use std::sync::{Arc, Mutex};
 
 use devices::Bus;
 use devices::pci::{
-    BarWindow, ConfigMechanism1, Ecam, PciAddress, PciFunction, PciIntxLine, PciQueueNotifications,
-    PciRootError,
+    BarWindow, ConfigMechanism1, Ecam, PciAddress, PciFunction, PciIntxLine, PciMsiSender,
+    PciQueueNotifications, PciRootError,
 };
 use devices::virtio::{
     CreatePciTransportError, VIRTIO_PCI_BAR0_SIZE, VirtioDevice, VirtioPciTransport,
 };
+use kvm_bindings::kvm_msi;
 use kvm_ioctls::{IoEventAddress, NoDatamatch, VmFd};
 use utils::eventfd::EventFd;
 use vm_memory::GuestMemoryMmap;
@@ -62,6 +63,28 @@ impl PciIntxLine for KvmPciIntxLine {
         self.vm
             .set_irq_line(self.gsi, asserted)
             .map_err(|err| std::io::Error::from_raw_os_error(err.errno()))
+    }
+}
+
+/// Delivers a function's MSI-X messages with KVM_SIGNAL_MSI, so the guest
+/// takes each interrupt without reading the ISR.
+struct KvmPciMsiSender {
+    vm: Arc<VmFd>,
+}
+
+impl PciMsiSender for KvmPciMsiSender {
+    fn send(&self, address: u64, data: u32) -> io::Result<()> {
+        let msi = kvm_msi {
+            address_lo: address as u32,
+            address_hi: (address >> u32::BITS) as u32,
+            data,
+            ..Default::default()
+        };
+        // Zero is a message the guest blocked, which it asked for.
+        self.vm
+            .signal_msi(msi)
+            .map(|_| ())
+            .map_err(|err| io::Error::from_raw_os_error(err.errno()))
     }
 }
 
@@ -150,12 +173,13 @@ impl PciHostManager {
             vm: vm.clone(),
             gsi: irq,
         });
+        let msi_sender: Arc<dyn PciMsiSender> = Arc::new(KvmPciMsiSender { vm: vm.clone() });
         let mut transport = VirtioPciTransport::new(
             guest_memory,
             device,
             irq as u8,
             intx_line,
-            None,
+            Some(msi_sender),
             bar_base as u32,
         )
         .map_err(Error::CreateTransport)?;
@@ -299,6 +323,40 @@ mod tests {
         assert_eq!(second.gsi, arch::IRQ_BASE + 2);
         assert_eq!(third.gsi, arch::IRQ_RTC_CMOS + 1);
         assert_eq!(fourth.gsi, arch::IRQ_RTC_CMOS + 2);
+    }
+
+    #[test]
+    fn test_pci_functions_offer_msix() {
+        let guest_mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0x0), 0x1000)]).unwrap();
+        let mut arch_mem_info = arch::ArchMemoryInfo::default();
+        let vm = builder::setup_vm(&guest_mem, &mut arch_mem_info, false).unwrap();
+        let _kvmioapic = KvmIoapic::new(vm.fd()).unwrap();
+
+        let irqs = IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_MAX, arch::IRQ_RESERVED);
+        let mut pci = PciHostManager::new(irqs);
+        let mut bus = Bus::new();
+        pci.register_mmio(&mut bus).unwrap();
+        let info = pci
+            .register_virtio_device(vm.fd_shared(), guest_mem, dummy_device())
+            .unwrap();
+
+        // Walk the function's capability list through ECAM.
+        let config = |offset: u64| {
+            let mut byte = [0u8];
+            let address = arch::x86_64::layout::PCI_ECAM_START
+                + (u64::from(info.device) << 15)
+                + (u64::from(info.function) << 12)
+                + offset;
+            assert!(bus.read(0, address, &mut byte));
+            byte[0]
+        };
+        let mut at = config(0x34);
+        let mut ids = Vec::new();
+        while at != 0 && ids.len() < 16 {
+            ids.push(config(u64::from(at)));
+            at = config(u64::from(at) + 1);
+        }
+        assert!(ids.contains(&0x11), "capabilities {ids:x?} have no MSI-X");
     }
 
     #[test]
