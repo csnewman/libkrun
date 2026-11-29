@@ -160,7 +160,7 @@ impl MmioInterrupt {
 impl InterruptHandler for MmioInterrupt {
     fn try_signal(&self, interrupt: InterruptType) -> Result<(), crate::Error> {
         let (status, name) = match interrupt {
-            InterruptType::UsedQueue => (VIRTIO_MMIO_INT_VRING, "signal_used_queue"),
+            InterruptType::UsedQueue(_) => (VIRTIO_MMIO_INT_VRING, "signal_used_queue"),
             InterruptType::ConfigChange => (VIRTIO_MMIO_INT_CONFIG, "signal_config_change"),
         };
         debug!(target: &self.0.log_target, "interrupt: {name}");

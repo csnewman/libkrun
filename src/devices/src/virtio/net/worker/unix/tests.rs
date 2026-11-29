@@ -16,7 +16,7 @@ struct Interrupts(AtomicUsize);
 
 impl InterruptHandler for Interrupts {
     fn try_signal(&self, interrupt: InterruptType) -> Result<(), crate::Error> {
-        assert!(matches!(interrupt, InterruptType::UsedQueue));
+        assert!(matches!(interrupt, InterruptType::UsedQueue(_)));
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
