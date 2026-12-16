@@ -1832,6 +1832,7 @@ impl<'vmm> AttachDevice<'vmm> for BlockDevice {
             self.is_read_only,
             self.direct_io,
             self.sync_mode,
+            1,
         )
         .map_err(os_error("create the block device"))?;
 
