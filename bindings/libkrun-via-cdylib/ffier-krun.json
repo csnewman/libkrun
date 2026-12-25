@@ -2730,8 +2730,17 @@
         "kind": "all",
         "value": [
           {
-            "kind": "target_os",
-            "value": "linux"
+            "kind": "any",
+            "value": [
+              {
+                "kind": "target_os",
+                "value": "linux"
+              },
+              {
+                "kind": "target_os",
+                "value": "macos"
+              }
+            ]
           },
           {
             "kind": "not",
@@ -2805,8 +2814,17 @@
         "kind": "all",
         "value": [
           {
-            "kind": "target_os",
-            "value": "linux"
+            "kind": "any",
+            "value": [
+              {
+                "kind": "target_os",
+                "value": "linux"
+              },
+              {
+                "kind": "target_os",
+                "value": "macos"
+              }
+            ]
           },
           {
             "kind": "not",
@@ -6422,8 +6440,17 @@
         "kind": "all",
         "value": [
           {
-            "kind": "target_os",
-            "value": "linux"
+            "kind": "any",
+            "value": [
+              {
+                "kind": "target_os",
+                "value": "linux"
+              },
+              {
+                "kind": "target_os",
+                "value": "macos"
+              }
+            ]
           },
           {
             "kind": "not",

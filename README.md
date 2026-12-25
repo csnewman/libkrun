@@ -66,9 +66,10 @@ Each has its own soname and can coexist with the standard library.
 
 libkrun supports virtio consoles, block devices, shared filesystems, graphics,
 input, networking, vsock, random number generation and free-page reporting
-through virtio-balloon. Linux hosts also support memory hotplug through
-virtio-mem, virtio-rtc and external device backends through vhost-user. Some
-devices require [build options](docs/building.md#optional-build-features).
+through virtio-balloon. Linux and macOS hosts also support memory hotplug
+through virtio-mem, and Linux hosts virtio-rtc and external device backends
+through vhost-user. Some devices require
+[build options](docs/building.md#optional-build-features).
 
 For networking, attach a **virtio-net** interface to a userspace proxy such as
 [passt](https://passt.top/passt/about/) or
