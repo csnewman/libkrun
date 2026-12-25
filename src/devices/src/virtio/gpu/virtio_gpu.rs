@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(target_os = "linux")]
 use std::env;
 #[cfg(target_os = "linux")]
@@ -36,6 +36,8 @@ use rutabaga_gfx::{
 use utils::worker_message::WorkerMessage;
 use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 
+use super::protocol::GpuCommand;
+use super::record::{self, Blob, Context, Kind, Resource, RingChange, Session};
 use super::{GpuError, Result};
 use crate::display::{DisplayInfo, edid_bytes, query_displays};
 use crate::virtio::fs::ExportTable;
@@ -245,6 +247,13 @@ pub struct FenceState {
     completed_fences: BTreeMap<VirtioGpuRing, u64>,
 }
 
+impl FenceState {
+    /// No command waits on a fence to be answered.
+    pub fn is_idle(&self) -> bool {
+        self.descs.is_empty()
+    }
+}
+
 #[derive(Copy, Clone, Debug, Default)]
 struct AssociatedScanouts(u32);
 
@@ -307,12 +316,25 @@ pub struct VirtioGpuScanout {
     height: u32,
 }
 
+/// The resources and contexts a guest had that didn't survive a restore. The
+/// guest still names them, and is told they are gone.
+#[derive(Default)]
+pub struct Lost {
+    pub resources: BTreeSet<u32>,
+    pub contexts: BTreeSet<u32>,
+    /// Blobs of a lost Venus context that another context still uses, made
+    /// again as blank textures. The guest still takes them for blobs.
+    pub stand_ins: BTreeSet<u32>,
+}
+
 /// The GPU state on the worker thread, which creates the display backend `B`
 /// and keeps it there.
 pub struct VirtioGpu<B> {
-    rutabaga: Rutabaga,
+    pub(super) rutabaga: Rutabaga,
     resources: BTreeMap<u32, VirtioGpuResource>,
-    fence_state: Arc<Mutex<FenceState>>,
+    pub(super) fence_state: Arc<Mutex<FenceState>>,
+    pub(super) rec: Session,
+    pub(super) lost: Lost,
     #[cfg(target_os = "macos")]
     map_sender: Sender<WorkerMessage>,
     scanouts: [Option<VirtioGpuScanout>; VIRTIO_GPU_MAX_SCANOUTS as usize],
@@ -477,6 +499,8 @@ impl<B: DisplayContext> VirtioGpu<B> {
             rutabaga,
             resources: Default::default(),
             fence_state,
+            rec: Session::default(),
+            lost: Lost::default(),
             scanouts: Default::default(),
             displays,
             display_context,
@@ -504,6 +528,64 @@ impl<B: DisplayContext> VirtioGpu<B> {
             }
             Err(_) => OkNoData,
         }
+    }
+
+    /// The answer to a command that names a resource or context lost in a
+    /// restore. Releasing one, detaching it from a context or unmapping it is
+    /// the guest agreeing it's gone, and succeeds; any other use is refused,
+    /// rather than deeper down where it would look like the guest made the id
+    /// up.
+    pub fn lost_command(&mut self, ctx_id: u32, cmd: &GpuCommand) -> Option<VirtioGpuResult> {
+        if self.lost.resources.is_empty()
+            && self.lost.contexts.is_empty()
+            && self.lost.stand_ins.is_empty()
+        {
+            return None;
+        }
+        let resource_id = match cmd {
+            GpuCommand::CtxCreate(_) => return None,
+            GpuCommand::CtxDestroy(_) if self.lost.contexts.remove(&ctx_id) => {
+                return Some(Ok(OkNoData));
+            }
+            GpuCommand::ResourceUnref(info) if self.lost.resources.remove(&info.resource_id) => {
+                return Some(Ok(OkNoData));
+            }
+            GpuCommand::CtxDetachResource(info)
+                if self.lost.contexts.contains(&ctx_id)
+                    || self.lost.resources.contains(&info.resource_id) =>
+            {
+                return Some(Ok(OkNoData));
+            }
+            GpuCommand::CtxAttachResource(info) => Some(info.resource_id),
+            GpuCommand::ResourceUnref(info) => {
+                self.lost.stand_ins.remove(&info.resource_id);
+                Some(info.resource_id)
+            }
+            GpuCommand::ResourceMapBlob(info)
+                if self.lost.stand_ins.contains(&info.resource_id) =>
+            {
+                return Some(Err(ErrUnspec));
+            }
+            GpuCommand::ResourceUnmapBlob(info)
+                if self.lost.stand_ins.contains(&info.resource_id)
+                    || self.lost.resources.contains(&info.resource_id) =>
+            {
+                return Some(Ok(OkNoData));
+            }
+            GpuCommand::ResourceAttachBacking(info) => Some(info.resource_id),
+            GpuCommand::ResourceDetachBacking(info) => Some(info.resource_id),
+            GpuCommand::TransferToHost2d(info) => Some(info.resource_id),
+            GpuCommand::ResourceMapBlob(info) => Some(info.resource_id),
+            GpuCommand::ResourceUnmapBlob(info) => Some(info.resource_id),
+            _ => None,
+        };
+        if ctx_id != 0 && self.lost.contexts.contains(&ctx_id) {
+            return Some(Err(ErrInvalidContextId));
+        }
+        if resource_id.is_some_and(|id| self.lost.resources.contains(&id)) {
+            return Some(Err(ErrInvalidResourceId));
+        }
+        None
     }
 
     pub fn force_ctx_0(&self) {
@@ -537,6 +619,11 @@ impl<B: DisplayContext> VirtioGpu<B> {
 
         // Rely on rutabaga to check for duplicate resource ids.
         self.resources.insert(resource_id, resource);
+        self.lost.resources.remove(&resource_id);
+        self.rec.resources.insert(
+            resource_id,
+            Resource::new(Kind::ThreeD(resource_create_3d.into())),
+        );
         Ok(self.result_from_query(resource_id))
     }
 
@@ -560,6 +647,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
         }
 
         self.rutabaga.unref_resource(resource_id)?;
+        self.rec.forget(resource_id);
         Ok(OkNoData)
     }
 
@@ -594,6 +682,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
             debug!("Disabling scanout {scanout_id:?}");
             *scanout = None;
             self.display_context.disable_scanout(scanout_id)?;
+            self.rec.scanouts.remove(&scanout_id);
             return Ok(OkNoData);
         }
 
@@ -617,6 +706,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
             width,
             height,
         });
+        self.rec.scanouts.insert(scanout_id, resource_id);
         Ok(OkNoData)
     }
 
@@ -747,12 +837,18 @@ impl<B: DisplayContext> VirtioGpu<B> {
     ) -> VirtioGpuResult {
         let rutabaga_iovecs = sglist_to_rutabaga_iovecs(&vecs[..], mem).map_err(|_| ErrUnspec)?;
         self.rutabaga.attach_backing(resource_id, rutabaga_iovecs)?;
+        if let Some(r) = self.rec.resources.get_mut(&resource_id) {
+            r.backing = Some(record::entries(&vecs));
+        }
         Ok(OkNoData)
     }
 
     /// Detaches any previously attached iovecs from the resource.
     pub fn detach_backing(&mut self, resource_id: u32) -> VirtioGpuResult {
         self.rutabaga.detach_backing(resource_id)?;
+        if let Some(r) = self.rec.resources.get_mut(&resource_id) {
+            r.backing = None;
+        }
         Ok(OkNoData)
     }
 
@@ -797,24 +893,36 @@ impl<B: DisplayContext> VirtioGpu<B> {
     ) -> VirtioGpuResult {
         self.rutabaga
             .create_context(ctx_id, context_init, context_name)?;
+        self.lost.contexts.remove(&ctx_id);
+        self.rec.contexts.insert(
+            ctx_id,
+            Context::new(context_init, context_name.map(String::from)),
+        );
         Ok(OkNoData)
     }
 
     /// Destroys a rutabaga context.
     pub fn destroy_context(&mut self, ctx_id: u32) -> VirtioGpuResult {
         self.rutabaga.destroy_context(ctx_id)?;
+        self.rec.contexts.remove(&ctx_id);
         Ok(OkNoData)
     }
 
     /// Attaches a resource to a rutabaga context.
     pub fn context_attach_resource(&mut self, ctx_id: u32, resource_id: u32) -> VirtioGpuResult {
         self.rutabaga.context_attach_resource(ctx_id, resource_id)?;
+        if let Some(c) = self.rec.contexts.get_mut(&ctx_id) {
+            c.attached.insert(resource_id);
+        }
         Ok(OkNoData)
     }
 
     /// Detaches a resource from a rutabaga context.
     pub fn context_detach_resource(&mut self, ctx_id: u32, resource_id: u32) -> VirtioGpuResult {
         self.rutabaga.context_detach_resource(ctx_id, resource_id)?;
+        if let Some(c) = self.rec.contexts.get_mut(&ctx_id) {
+            c.attached.remove(&resource_id);
+        }
         Ok(OkNoData)
     }
 
@@ -826,6 +934,17 @@ impl<B: DisplayContext> VirtioGpu<B> {
         fence_ids: &[u64],
     ) -> VirtioGpuResult {
         self.rutabaga.submit_command(ctx_id, commands, fence_ids)?;
+        if let Some(c) = self.rec.contexts.get_mut(&ctx_id) {
+            if let Some(v) = c.virgl.as_mut() {
+                v.observe(commands);
+            } else if record::is_venus(c.init) {
+                match record::ring_change(commands) {
+                    Some(RingChange::Created(r)) => c.rings.push(r),
+                    Some(RingChange::Destroyed(id)) => c.rings.retain(|r| r.id != id),
+                    None => {}
+                }
+            }
+        }
         Ok(OkNoData)
     }
 
@@ -902,6 +1021,18 @@ impl<B: DisplayContext> VirtioGpu<B> {
 
         // Rely on rutabaga to check for duplicate resource ids.
         self.resources.insert(resource_id, resource);
+        self.lost.resources.remove(&resource_id);
+        self.rec.resources.insert(
+            resource_id,
+            Resource::new(Kind::Blob(Blob {
+                ctx_id,
+                blob_mem: resource_create_blob.blob_mem,
+                blob_flags: resource_create_blob.blob_flags,
+                blob_id: resource_create_blob.blob_id,
+                size: resource_create_blob.size,
+                entries: record::entries(&vecs),
+            })),
+        );
         Ok(self.result_from_query(resource_id))
     }
 
@@ -1017,6 +1148,9 @@ impl<B: DisplayContext> VirtioGpu<B> {
         }
 
         resource.shmem_offset = Some(offset);
+        if let Some(r) = self.rec.resources.get_mut(&resource_id) {
+            r.mapped_at = Some(offset);
+        }
         // Access flags not a part of the virtio-gpu spec.
         Ok(OkMapInfo {
             map_info: map_info & RUTABAGA_MAP_CACHE_MASK,
@@ -1038,6 +1172,9 @@ impl<B: DisplayContext> VirtioGpu<B> {
         let Some(offset) = resource.shmem_offset.take() else {
             return Ok(OkNoData);
         };
+        if let Some(r) = self.rec.resources.get_mut(&resource_id) {
+            r.mapped_at = None;
+        }
 
         debug!(
             "unmapping resource {resource_id}: offset={offset:x}, size={}",
@@ -1144,6 +1281,8 @@ mod test {
             fence_state: Default::default(),
             map_sender,
             scanouts: Default::default(),
+            rec: Default::default(),
+            lost: Default::default(),
             displays: Box::new([]),
             display_context: NoopDisplay,
         };
