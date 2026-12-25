@@ -1760,6 +1760,7 @@ pub struct BlockDevice {
     direct_io: bool,
     sync_mode: SyncMode,
     num_queues: usize,
+    io_uring: bool,
 }
 
 #[cfg_attr(feature = "ffi", ffier::export(send, cfg = "feature = \"blk\""))]
@@ -1782,6 +1783,7 @@ impl BlockDevice {
             direct_io: false,
             sync_mode: SyncMode::default(),
             num_queues: 1,
+            io_uring: false,
         })
     }
 
@@ -1809,6 +1811,16 @@ impl BlockDevice {
     /// drivers negotiate multiqueue; other guests use the first queue.
     pub fn set_num_queues(&mut self, num_queues: usize) {
         self.num_queues = num_queues;
+    }
+
+    /// Set whether each queue serves its requests through io_uring, so that it can have many in
+    /// progress at once and doesn't copy their data.
+    ///
+    /// Disabled by default. It only has an effect on Linux, for raw images that can be accessed in
+    /// blocks of 512 bytes, where the host allows io_uring. Requests complete in any order, as
+    /// virtio-blk allows.
+    pub fn set_io_uring(&mut self, enabled: bool) {
+        self.io_uring = enabled;
     }
 
     /// No-op: the read pool was removed, and reads now run on the device's
@@ -1839,7 +1851,12 @@ impl<'vmm> AttachDevice<'vmm> for BlockDevice {
     ) -> Result<(), ConfigurationError> {
         use devices::virtio::CacheType;
 
-        let block = devices::virtio::Block::new(
+        #[cfg(target_os = "linux")]
+        let uring_path =
+            (self.io_uring && self.format == DiskFormat::Raw).then(|| self.disk_image_path.clone());
+
+        #[cfg_attr(not(target_os = "linux"), expect(unused_mut))]
+        let mut block = devices::virtio::Block::new(
             self.id,
             None,
             CacheType::auto(&self.disk_image_path),
@@ -1851,6 +1868,12 @@ impl<'vmm> AttachDevice<'vmm> for BlockDevice {
             self.num_queues,
         )
         .map_err(os_error("create the block device"))?;
+        #[cfg(target_os = "linux")]
+        if let Some(path) = uring_path {
+            block
+                .use_uring(&path, self.direct_io)
+                .map_err(os_error("open the disk image for io_uring"))?;
+        }
 
         let inner = Arc::new(Mutex::new(block));
         ctx.register(inner)

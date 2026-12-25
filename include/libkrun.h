@@ -1121,6 +1121,18 @@ typedef void (*krun_block_device_set_sync_mode_fn)(KrunBlockDevice handle, uint3
  */
 void krun_block_device_set_num_queues(KrunBlockDevice handle, size_t num_queues);
 typedef void (*krun_block_device_set_num_queues_fn)(KrunBlockDevice handle, size_t num_queues);
+
+/**
+ * Set whether each queue serves its requests through io_uring, so that it can have many in
+ * progress at once and doesn't copy their data.
+ *
+ * Disabled by default. It only has an effect on Linux, for raw images that can be accessed in
+ * blocks of 512 bytes, where the host allows io_uring. Requests complete in any order, as
+ * virtio-blk allows.
+ */
+void krun_block_device_set_io_uring(KrunBlockDevice handle, bool enabled);
+typedef void (*krun_block_device_set_io_uring_fn)(KrunBlockDevice handle, bool enabled);
+
 /**
  * No-op: the read pool was removed, and reads now run on the device's
  * per-queue worker threads. Use [`set_num_queues`](Self::set_num_queues)

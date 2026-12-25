@@ -1,13 +1,21 @@
 use crate::virtio::descriptor_utils::{Reader, Writer};
 
 use super::super::DeviceQueue;
+#[cfg(target_os = "linux")]
+use super::SECTOR_SIZE;
 use super::device::{CacheType, DiskProperties};
+#[cfg(target_os = "linux")]
+use super::uring::{Buffer, InvalidRequest, Operation, Uring};
 use crate::virtio::DescriptorChain;
 
 use crate::virtio::InterruptTransport;
+#[cfg(target_os = "linux")]
+use std::fs::File;
 use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
+use std::os::fd::RawFd;
 use std::result;
 use std::sync::Arc;
 use std::thread;
@@ -60,6 +68,11 @@ pub struct DiscardWriteData {
 // Safe because DiscardWriteData only contains plain data.
 unsafe impl ByteValued for DiscardWriteData {}
 
+/// How many requests to queue on the ring before submitting them. A request for cached data
+/// completes as it is submitted, so waiting for the rest of a full queue would leave the guest idle.
+#[cfg(target_os = "linux")]
+const SUBMIT_BATCH: usize = 8;
+
 pub struct BlockQueueWorker {
     queue_index: u16,
     device_queue: DeviceQueue,
@@ -67,6 +80,10 @@ pub struct BlockQueueWorker {
     mem: GuestMemoryMmap,
     disk: Arc<DiskProperties>,
     stop_fd: EventFd,
+    #[cfg(target_os = "linux")]
+    uring_file: Option<Arc<File>>,
+    #[cfg(target_os = "linux")]
+    uring: Option<Uring>,
 }
 
 impl BlockQueueWorker {
@@ -85,7 +102,17 @@ impl BlockQueueWorker {
             mem,
             disk,
             stop_fd,
+            #[cfg(target_os = "linux")]
+            uring_file: None,
+            #[cfg(target_os = "linux")]
+            uring: None,
         }
+    }
+
+    /// Serves the queue through io_uring where it can. `file` is the raw image of the disk.
+    #[cfg(target_os = "linux")]
+    pub fn use_uring(&mut self, file: Arc<File>) {
+        self.uring_file = Some(file);
     }
 
     pub fn run(self) -> thread::JoinHandle<()> {
@@ -112,6 +139,17 @@ impl BlockQueueWorker {
             &EpollEvent::new(EventSet::IN, stop_ev_fd as u64),
         );
 
+        #[cfg(target_os = "linux")]
+        let uring_ev_fd = self.start_uring();
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = uring_ev_fd {
+            let _ = epoll.ctl(
+                ControlOperation::Add,
+                fd,
+                &EpollEvent::new(EventSet::IN, fd as u64),
+            );
+        }
+
         let mut epoll_events = vec![EpollEvent::new(EventSet::empty(), 0); 32];
         loop {
             match epoll.wait(epoll_events.len(), -1, epoll_events.as_mut_slice()) {
@@ -127,9 +165,15 @@ impl BlockQueueWorker {
                                     self.process_virtio_queues();
                                 }
                             }
+                            #[cfg(target_os = "linux")]
+                            EventSet::IN if Some(source) == uring_ev_fd => {
+                                self.process_uring_completions(Uring::take_completed);
+                            }
                             EventSet::IN if source == stop_ev_fd => {
                                 debug!("stopping worker thread");
                                 let _ = self.stop_fd.read();
+                                #[cfg(target_os = "linux")]
+                                self.process_uring_completions(Uring::drain);
                                 return;
                             }
                             _ => {
@@ -145,6 +189,81 @@ impl BlockQueueWorker {
                 }
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn start_uring(&mut self) -> Option<RawFd> {
+        let file = self.uring_file.take()?;
+        let (req_align, mem_align) = {
+            let image = self.disk.file.read().unwrap();
+            (image.req_align(), image.mem_align())
+        };
+        let capacity = self.disk.nsectors() * SECTOR_SIZE;
+        match Uring::new(file, capacity, req_align, mem_align) {
+            Ok(uring) => {
+                let fd = uring.completion_evt().as_raw_fd();
+                self.uring = Some(uring);
+                Some(fd)
+            }
+            Err(e) => {
+                warn!("io_uring isn't available, so the disk is served without it: {e}");
+                None
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_uring_completions(
+        &mut self,
+        take: impl Fn(&mut Uring, &GuestMemoryMmap) -> Vec<(u16, u32)>,
+    ) {
+        let Some(uring) = self.uring.as_mut() else {
+            return;
+        };
+        let used = take(uring, &self.mem);
+        if used.is_empty() {
+            return;
+        }
+        for (head_index, len) in used {
+            self.add_used(head_index, len);
+        }
+        self.signal_used_queue();
+    }
+
+    /// Returns whether the request is complete, or `None` if it isn't one for the ring.
+    #[cfg(target_os = "linux")]
+    fn dispatch_to_uring(
+        &mut self,
+        mem: &GuestMemoryMmap,
+        head: &DescriptorChain<'_>,
+        header: RequestHeader,
+    ) -> Option<Result<bool, InvalidRequest>> {
+        let uring = self.uring.as_mut()?;
+        let operation = match header.request_type {
+            VIRTIO_BLK_T_IN => Operation::Read,
+            VIRTIO_BLK_T_OUT => Operation::Write,
+            VIRTIO_BLK_T_FLUSH if self.disk.cache_type() == CacheType::Writeback => {
+                Operation::Flush
+            }
+            _ => return None,
+        };
+        let buffer = |descriptor: DescriptorChain<'_>| (descriptor.addr, descriptor.len);
+        let readable: Vec<Buffer> = head.clone().into_iter().readable().map(buffer).collect();
+        let writable: Vec<Buffer> = head.clone().into_iter().writable().map(buffer).collect();
+        let pushed = uring.push(
+            mem,
+            head.index,
+            operation,
+            header.sector,
+            &readable,
+            &writable,
+        );
+        Some(pushed.map(|used_len| {
+            if let Some(used_len) = used_len {
+                self.add_used(head.index, used_len);
+            }
+            used_len.is_some()
+        }))
     }
 
     fn add_used(&mut self, head_index: u16, len: u32) {
@@ -170,8 +289,24 @@ impl BlockQueueWorker {
         loop {
             self.device_queue.queue.disable_notification(&mem).unwrap();
             while let Some(head) = self.device_queue.queue.pop(&mem) {
-                self.dispatch_request(&mem, head);
-                self.signal_used_queue();
+                if self.dispatch_request(&mem, head) {
+                    self.signal_used_queue();
+                }
+                #[cfg(target_os = "linux")]
+                if self
+                    .uring
+                    .as_mut()
+                    .is_some_and(|uring| uring.queued() >= SUBMIT_BATCH)
+                {
+                    self.process_uring_completions(|uring, mem| {
+                        uring.submit();
+                        uring.take_completed(mem)
+                    });
+                }
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(uring) = self.uring.as_mut() {
+                uring.submit();
             }
             if !self.device_queue.queue.enable_notification(&mem).unwrap() {
                 break;
@@ -179,22 +314,23 @@ impl BlockQueueWorker {
         }
     }
 
-    fn dispatch_request(&mut self, mem: &GuestMemoryMmap, head: DescriptorChain<'_>) {
+    /// Returns whether the request is complete.
+    fn dispatch_request(&mut self, mem: &GuestMemoryMmap, head: DescriptorChain<'_>) -> bool {
         let head_index = head.index;
         let mut writer = match Writer::new(mem, head.clone()) {
             Ok(writer) => writer,
             Err(e) => {
                 error!("invalid descriptor chain: {e:?}");
                 self.add_used(head_index, 0);
-                return;
+                return true;
             }
         };
         let Some(data_len) = writer.available_bytes().checked_sub(1) else {
             self.add_used(head_index, 0);
-            return;
+            return true;
         };
         let status_writer = writer.split_at(data_len).unwrap();
-        let mut reader = match Reader::new(mem, head) {
+        let mut reader = match Reader::new(mem, head.clone()) {
             Ok(r) => r,
             Err(e) => {
                 error!("invalid descriptor chain: {e:?}");
@@ -203,7 +339,7 @@ impl BlockQueueWorker {
                     status_writer,
                     Err(RequestError::InvalidDataLength),
                 );
-                return;
+                return true;
             }
         };
         let request_header: RequestHeader = match reader.read_obj() {
@@ -215,12 +351,27 @@ impl BlockQueueWorker {
                     status_writer,
                     Err(RequestError::ReadingFromDescriptor(e)),
                 );
-                return;
+                return true;
             }
         };
 
+        #[cfg(target_os = "linux")]
+        match self.dispatch_to_uring(mem, &head, request_header) {
+            Some(Ok(complete)) => return complete,
+            Some(Err(InvalidRequest)) => {
+                self.complete_request(
+                    head_index,
+                    status_writer,
+                    Err(RequestError::InvalidDataLength),
+                );
+                return true;
+            }
+            None => {}
+        }
+
         let result = Self::process_request(request_header, &mut reader, &mut writer, &self.disk);
         self.complete_request(head_index, status_writer, result);
+        true
     }
 
     fn complete_request(

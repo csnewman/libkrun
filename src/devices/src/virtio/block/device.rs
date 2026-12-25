@@ -13,6 +13,8 @@ use std::mem::size_of;
 use std::os::linux::fs::MetadataExt;
 #[cfg(target_os = "macos")]
 use std::os::macos::fs::MetadataExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::result;
 use std::sync::{Arc, RwLock};
@@ -248,6 +250,9 @@ pub struct Block {
     cache_type: CacheType,
     disk_image: Arc<RwLock<FormatAccess<Box<dyn DynStorage>>>>,
     disk_image_id: Vec<u8>,
+    /// The raw image, if it's to be served through io_uring.
+    #[cfg(target_os = "linux")]
+    uring_file: Option<Arc<File>>,
     worker_threads: Vec<JoinHandle<()>>,
     worker_stopfds: Vec<EventFd>,
 
@@ -380,6 +385,8 @@ impl Block {
             cache_type,
             disk_image,
             disk_image_id,
+            #[cfg(target_os = "linux")]
+            uring_file: None,
             queue_config: vec![QueueConfig::new(QUEUE_SIZE); clamped],
             avail_features,
             acked_features: 0u64,
@@ -387,6 +394,18 @@ impl Block {
             worker_threads: Vec::new(),
             worker_stopfds,
         })
+    }
+
+    /// Serves a raw image through io_uring, straight between its file and guest memory.
+    #[cfg(target_os = "linux")]
+    pub fn use_uring(&mut self, raw_image_path: &Path, direct_io: bool) -> io::Result<()> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(!self.is_read_only());
+        if direct_io {
+            options.custom_flags(libc::O_DIRECT);
+        }
+        self.uring_file = Some(Arc::new(options.open(raw_image_path)?));
+        Ok(())
     }
 
     /// Provides the ID of this block device.
@@ -493,15 +512,20 @@ impl VirtioDevice for Block {
             .zip(self.worker_stopfds.iter())
             .enumerate()
             .map(|(queue_index, (device_queue, stopfd))| {
-                BlockQueueWorker::new(
+                #[cfg_attr(not(target_os = "linux"), expect(unused_mut))]
+                let mut worker = BlockQueueWorker::new(
                     queue_index as u16,
                     device_queue,
                     interrupt.clone(),
                     mem.clone(),
                     Arc::clone(&disk),
                     stopfd.try_clone().unwrap(),
-                )
-                .run()
+                );
+                #[cfg(target_os = "linux")]
+                if let Some(file) = &self.uring_file {
+                    worker.use_uring(Arc::clone(file));
+                }
+                worker.run()
             })
             .collect();
 
