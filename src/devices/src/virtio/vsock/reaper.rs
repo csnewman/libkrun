@@ -1,9 +1,9 @@
 use std::collections::HashMap;
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::proxy_map::{ProxyKey, ProxyMap};
-use crossbeam_channel::Receiver;
+use crossbeam_channel::{Receiver, RecvTimeoutError};
 
 const TIMEOUT: Duration = Duration::new(5, 0);
 
@@ -57,17 +57,22 @@ impl ReaperThread {
     fn work(&mut self) {
         loop {
             let timeout = self.check_expiration();
-            if let Ok(key) = self.receiver.recv_timeout(timeout) {
-                self.released_map.insert(key, Instant::now());
+            match self.receiver.recv_timeout(timeout) {
+                Ok(key) => {
+                    self.released_map.insert(key, Instant::now());
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
             }
         }
     }
 
-    pub fn run(mut self) {
+    /// Runs until every sender of released proxies is gone.
+    pub fn run(mut self) -> JoinHandle<()> {
         thread::Builder::new()
             .name("vsock reaper".into())
             .spawn(move || self.work())
-            .unwrap();
+            .unwrap()
     }
 }
 

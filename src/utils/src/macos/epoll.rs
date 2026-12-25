@@ -5,8 +5,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::io;
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bitflags::bitflags;
@@ -148,14 +149,14 @@ impl EpollEvent {
 
 #[derive(Debug)]
 pub struct Epoll {
-    queue: RawFd,
+    queue: Arc<OwnedFd>,
     kevs: Vec<Kevent>,
 }
 
 impl Clone for Epoll {
     fn clone(&self) -> Self {
         Epoll {
-            queue: self.queue,
+            queue: self.queue.clone(),
             kevs: Vec::new(),
         }
     }
@@ -167,8 +168,10 @@ impl Epoll {
         if queue == -1 {
             Err(io::Error::last_os_error())
         } else {
+            // SAFETY: `kqueue` returned a new descriptor.
+            let queue = unsafe { OwnedFd::from_raw_fd(queue) };
             Ok(Epoll {
-                queue,
+                queue: Arc::new(queue),
                 kevs: Vec::new(),
             })
         }
@@ -215,7 +218,7 @@ impl Epoll {
                 }
                 let ret = unsafe {
                     libc::kevent(
-                        self.queue,
+                        self.queue.as_raw_fd(),
                         kevs.as_ptr() as *const libc::kevent,
                         kevs.len() as i32,
                         ptr::null_mut(),
@@ -265,7 +268,7 @@ impl Epoll {
                 for kev in &kevs {
                     let _ = unsafe {
                         libc::kevent(
-                            self.queue,
+                            self.queue.as_raw_fd(),
                             (kev as *const Kevent).cast(),
                             1,
                             ptr::null_mut(),
@@ -304,7 +307,7 @@ impl Epoll {
         debug_assert!(spare.len() >= max_events);
         let ret = unsafe {
             libc::kevent(
-                self.queue,
+                self.queue.as_raw_fd(),
                 ptr::null(),
                 0,
                 spare.as_mut_ptr().cast::<libc::kevent>(),
@@ -363,14 +366,23 @@ impl Epoll {
             data: delay_us as isize,
             udata: udata as *mut libc::c_void,
         };
-        let ret = unsafe { libc::kevent(self.queue, &kev, 1, ptr::null_mut(), 0, ptr::null()) };
+        let ret = unsafe {
+            libc::kevent(
+                self.queue.as_raw_fd(),
+                &kev,
+                1,
+                ptr::null_mut(),
+                0,
+                ptr::null(),
+            )
+        };
         assert_eq!(ret, 0);
     }
 }
 
 impl AsRawFd for Epoll {
     fn as_raw_fd(&self) -> RawFd {
-        self.queue
+        self.queue.as_raw_fd()
     }
 }
 
@@ -379,6 +391,27 @@ mod tests {
     use super::*;
 
     use crate::eventfd::{EFD_NONBLOCK, EventFd};
+
+    #[test]
+    fn a_clone_outlives_the_original() {
+        let epoll = Epoll::new().unwrap();
+        let mut clone = epoll.clone();
+        drop(epoll);
+
+        let event_fd = EventFd::new(EFD_NONBLOCK).unwrap();
+        event_fd.write(1).unwrap();
+        let fd = event_fd.as_raw_fd();
+        clone
+            .ctl(
+                ControlOperation::Add,
+                fd,
+                &EpollEvent::new(EventSet::IN, fd as u64),
+            )
+            .unwrap();
+        let mut events = [EpollEvent::default()];
+        assert_eq!(clone.wait(1, 0, &mut events).unwrap(), 1);
+        assert_eq!(events[0].fd(), fd);
+    }
 
     #[test]
     fn test_event_ops() {
@@ -407,7 +440,6 @@ mod tests {
         const MAX_EVENTS: usize = 10;
 
         let mut epoll = Epoll::new().unwrap();
-        assert_eq!(epoll.queue, epoll.as_raw_fd());
 
         // Let's test different scenarios for `epoll_ctl()` and `epoll_wait()` functionality.
 

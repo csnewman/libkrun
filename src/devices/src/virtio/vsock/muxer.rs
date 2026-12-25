@@ -11,6 +11,7 @@ use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, RwLock};
+use std::thread::JoinHandle;
 #[cfg(windows)]
 use utils::windows::RawFd;
 
@@ -187,6 +188,10 @@ pub struct VsockMuxer {
     unix_ipc_port_map: Option<HashMap<u32, (PathBuf, bool)>>,
     tsi_flags: TsiFlags,
     rx_available_evt: EventFd,
+    stop_evt: EventFd,
+    #[cfg(target_os = "macos")]
+    timesync_stop: Option<Sender<()>>,
+    threads: Vec<JoinHandle<()>>,
     /// Optional cap on live proxies, guarding the VMM's file descriptors.
     proxy_limit: Option<usize>,
 }
@@ -231,6 +236,10 @@ impl VsockMuxer {
             tsi_flags,
             rx_available_evt: EventFd::new(utils::eventfd::EFD_NONBLOCK)
                 .map_err(VsockError::EventFd)?,
+            stop_evt: EventFd::new(utils::eventfd::EFD_NONBLOCK).map_err(VsockError::EventFd)?,
+            #[cfg(target_os = "macos")]
+            timesync_stop: None,
+            threads: Vec::new(),
             proxy_limit,
         })
     }
@@ -247,9 +256,16 @@ impl VsockMuxer {
 
         #[cfg(target_os = "macos")]
         {
-            let timesync =
-                TimesyncThread::new(self.cid, mem.clone(), queue.clone(), interrupt.clone());
-            timesync.run();
+            let (stop_sender, stop) = unbounded();
+            let timesync = TimesyncThread::new(
+                self.cid,
+                mem.clone(),
+                queue.clone(),
+                interrupt.clone(),
+                stop,
+            );
+            self.threads.push(timesync.run());
+            self.timesync_stop = Some(stop_sender);
         }
 
         let (sender, receiver) = unbounded();
@@ -265,12 +281,41 @@ impl VsockMuxer {
             sender.clone(),
             self.unix_ipc_port_map.clone().unwrap_or_default(),
             self.rx_available_evt.try_clone().unwrap(),
+            self.stop_evt.try_clone().unwrap(),
         );
-        thread.run();
+        self.threads.push(thread.run());
 
         self.reaper_sender = Some(sender);
         let reaper = ReaperThread::new(receiver, self.proxy_map.clone());
-        reaper.run();
+        self.threads.push(reaper.run());
+    }
+
+    /// Stops the threads, which reach the guest's queues by themselves, and closes every
+    /// connection. Returns whether the muxer can be activated again.
+    pub(crate) fn reset(&mut self) -> bool {
+        let _ = self.stop_evt.write(1);
+        self.reaper_sender = None;
+        #[cfg(target_os = "macos")]
+        {
+            self.timesync_stop = None;
+        }
+        let mut stopped = true;
+        for thread in self.threads.drain(..) {
+            stopped &= thread.join().is_ok();
+        }
+        if !stopped {
+            error!("a vsock thread panicked");
+            return false;
+        }
+        let _ = self.stop_evt.read();
+
+        self.proxy_map.write().unwrap().clear();
+        self.rxq.lock().unwrap().clear();
+        self.epoll = Epoll::new().unwrap();
+        self.queue = None;
+        self.mem = None;
+        self.interrupt = None;
+        true
     }
 
     pub(crate) fn has_pending_rx(&self) -> bool {
@@ -1461,6 +1506,7 @@ mod stream_tests {
             sender,
             HashMap::new(),
             muxer.rx_available_evt.try_clone().unwrap(),
+            muxer.stop_evt.try_clone().unwrap(),
         );
         let mut poll = muxer.epoll.clone();
         let dispatch = |poll: &mut Epoll| {

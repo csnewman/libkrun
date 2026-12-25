@@ -4,6 +4,7 @@ use std::result;
 use std::thread;
 
 use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
+use utils::eventfd::{EFD_NONBLOCK, EventFd};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
 use crate::virtio::net::backend::ConnectError;
@@ -35,6 +36,19 @@ pub struct NetWorker {
     tx_frame_buf: [u8; MAX_BUFFER_SIZE],
     tx_frame_len: usize,
     tx_has_deferred_frame: bool,
+}
+
+pub struct NetWorkerHandle {
+    stop_evt: EventFd,
+    thread: thread::JoinHandle<Box<NetWorker>>,
+}
+
+impl NetWorkerHandle {
+    /// Stops the worker between two events and returns it.
+    pub fn stop(self) -> thread::Result<Box<NetWorker>> {
+        let _ = self.stop_evt.write(1);
+        self.thread.join()
+    }
 }
 
 impl NetWorker {
@@ -83,22 +97,54 @@ impl NetWorker {
         })
     }
 
-    pub fn run(self) {
-        thread::Builder::new()
-            .name("virtio-net worker".into())
-            .spawn(|| self.work())
-            .unwrap();
+    /// Moves a stopped worker to the queues of a new activation. It keeps its backend, since
+    /// connecting again would need the peer's cooperation, and its frame buffers, since part of
+    /// a frame may already have been sent or received.
+    pub fn set_queues(
+        &mut self,
+        rx_q: DeviceQueue,
+        tx_q: DeviceQueue,
+        interrupt: InterruptTransport,
+        mem: GuestMemoryMmap,
+        vnet_features: u64,
+    ) -> Result<(), ConnectError> {
+        self.backend.set_vnet_features(vnet_features)?;
+        self.rx_q = rx_q;
+        self.tx_q = tx_q;
+        self.interrupt = interrupt;
+        self.mem = mem;
+        Ok(())
     }
 
-    fn work(mut self) {
+    // Boxed because the frame buffers are too large to pass between threads by value.
+    pub fn run(self: Box<Self>) -> NetWorkerHandle {
+        let stop_evt = EventFd::new(EFD_NONBLOCK).unwrap();
+        let worker_stop_evt = stop_evt.try_clone().unwrap();
+        let thread = thread::Builder::new()
+            .name("virtio-net worker".into())
+            .spawn(move || self.work(worker_stop_evt))
+            .unwrap();
+        NetWorkerHandle { stop_evt, thread }
+    }
+
+    fn work(mut self: Box<Self>, stop_evt: EventFd) -> Box<Self> {
         #[cfg(target_os = "macos")]
         const TX_TIMER_FD: RawFd = -2;
 
         let virtq_rx_ev_fd = self.rx_q.event.as_raw_fd();
         let virtq_tx_ev_fd = self.tx_q.event.as_raw_fd();
         let backend_socket = self.backend.raw_socket_fd();
+        let stop_ev_fd = stop_evt.as_raw_fd();
 
         let mut epoll = Epoll::new().unwrap();
+
+        epoll
+            .ctl(
+                ControlOperation::Add,
+                stop_ev_fd,
+                &EpollEvent::new(EventSet::IN, stop_ev_fd as u64),
+            )
+            .unwrap();
 
         let _ = epoll.ctl(
             ControlOperation::Add,
@@ -127,6 +173,7 @@ impl NetWorker {
                         let source = event.fd();
                         let event_set = event.event_set();
                         match event_set {
+                            _ if source == stop_ev_fd => return self,
                             EventSet::IN if source == virtq_rx_ev_fd => {
                                 self.process_rx_queue_event();
                             }

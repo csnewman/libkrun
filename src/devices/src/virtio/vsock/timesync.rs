@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time;
 
 use super::super::Queue as VirtQueue;
@@ -7,6 +7,7 @@ use super::defs::uapi;
 use super::packet::VsockPacket;
 
 use crate::virtio::InterruptTransport;
+use crossbeam_channel::{Receiver, RecvTimeoutError};
 use vm_memory::GuestMemoryMmap;
 
 const UPDATE_INTERVAL: u64 = 60 * 1000 * 1000 * 1000;
@@ -18,6 +19,7 @@ pub struct TimesyncThread {
     mem: GuestMemoryMmap,
     queue_mutex: Arc<Mutex<VirtQueue>>,
     interrupt: InterruptTransport,
+    stop: Receiver<()>,
 }
 
 impl TimesyncThread {
@@ -26,12 +28,14 @@ impl TimesyncThread {
         mem: GuestMemoryMmap,
         queue_mutex: Arc<Mutex<VirtQueue>>,
         interrupt: InterruptTransport,
+        stop: Receiver<()>,
     ) -> Self {
         Self {
             cid,
             mem,
             queue_mutex,
             interrupt,
+            stop,
         }
     }
 
@@ -74,14 +78,18 @@ impl TimesyncThread {
             }
 
             last_awake = utils::time::get_time(utils::time::ClockType::Real);
-            thread::sleep(time::Duration::from_nanos(SLEEP_NSECS));
+            let sleep = time::Duration::from_nanos(SLEEP_NSECS);
+            if self.stop.recv_timeout(sleep) != Err(RecvTimeoutError::Timeout) {
+                return;
+            }
         }
     }
 
-    pub fn run(mut self) {
+    /// Runs until the sender for `stop` is gone.
+    pub fn run(mut self) -> JoinHandle<()> {
         thread::Builder::new()
             .name("vsock timesync".into())
             .spawn(move || self.work())
-            .unwrap();
+            .unwrap()
     }
 }

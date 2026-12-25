@@ -290,4 +290,114 @@ impl VirtioDevice for Vsock {
     fn is_activated(&self) -> bool {
         self.device_state.is_activated()
     }
+
+    fn reset(&mut self) -> bool {
+        if !self.muxer.reset() {
+            return false;
+        }
+        self.queue_rx = None;
+        self.queue_tx = None;
+        for event in &self.queue_events {
+            while event.read().is_ok() {}
+        }
+        while self.activate_evt.read().is_ok() {}
+        self.acked_features = 0;
+        self.device_state = DeviceState::Inactive;
+        true
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use utils::eventfd::EFD_NONBLOCK;
+    use vm_memory::{Bytes, GuestAddress};
+
+    use super::*;
+    use crate::virtio::device::{InterruptHandler, InterruptType};
+    use crate::virtio::queue::VIRTQ_DESC_F_WRITE;
+    use crate::virtio::queue::tests::VirtQueue as TestQueue;
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    const GUEST_PORT: u32 = 1024;
+    const PACKETS: GuestAddress = GuestAddress(0x4000);
+    const PACKET_SIZE: u32 = 0x400;
+
+    struct NoopInterrupt;
+
+    impl InterruptHandler for NoopInterrupt {
+        fn try_signal(&self, _interrupt: InterruptType) -> Result<(), crate::Error> {
+            Ok(())
+        }
+    }
+
+    fn wait_for<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
+        let start = Instant::now();
+        loop {
+            if let Some(value) = attempt() {
+                return value;
+            }
+            assert!(start.elapsed() < TIMEOUT, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Activates the device as a driver whose receive buffers are empty.
+    fn activate(vsock: &mut Vsock, mem: &GuestMemoryMmap, rx: &TestQueue) {
+        for i in 0..rx.size() {
+            let addr = PACKETS.0 + u64::from(i) * u64::from(PACKET_SIZE);
+            mem.write_slice(&[0; PACKET_SIZE as usize], GuestAddress(addr))
+                .unwrap();
+            rx.dtable[usize::from(i)].set(addr, PACKET_SIZE, VIRTQ_DESC_F_WRITE, 0);
+            rx.avail.ring[usize::from(i)].set(i);
+        }
+        rx.avail.idx.set(rx.size());
+        let queues = [rx.create_queue(), VirtQueue::new(8), VirtQueue::new(8)]
+            .map(|queue| DeviceQueue::new(queue, Arc::new(EventFd::new(EFD_NONBLOCK).unwrap())));
+        let interrupt = InterruptTransport::from_handler(Arc::new(NoopInterrupt));
+        vsock
+            .activate(mem.clone(), interrupt, queues.into())
+            .unwrap();
+    }
+
+    /// Connects from the host, and returns once the guest has the request.
+    fn connect(path: &Path, mem: &GuestMemoryMmap, rx: &TestQueue) -> UnixStream {
+        let host = wait_for("the socket", || UnixStream::connect(path).ok());
+        host.set_read_timeout(Some(TIMEOUT)).unwrap();
+        // On macOS the guest is sent the time as well.
+        wait_for("the request", || {
+            (0..rx.used.idx.get())
+                .any(|i| {
+                    const OP_OFFSET: u64 = 30;
+                    let addr = PACKETS.0 + u64::from(i) * u64::from(PACKET_SIZE) + OP_OFFSET;
+                    mem.read_obj::<u16>(GuestAddress(addr)).unwrap() == uapi::VSOCK_OP_REQUEST
+                })
+                .then_some(())
+        });
+        host
+    }
+
+    #[test]
+    fn a_reset_closes_connections_and_the_next_activation_takes_new_ones() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x8000)]).unwrap();
+        let path = std::env::temp_dir().join(format!("krun-reset-{}", std::process::id()));
+        let ports = HashMap::from([(GUEST_PORT, (path.clone(), true))]);
+        let mut vsock = Vsock::new(3, None, Some(ports), TsiFlags::empty(), None, None).unwrap();
+
+        for start in [0, 0x1000] {
+            let rx = TestQueue::new(GuestAddress(start), &mem, 8);
+            activate(&mut vsock, &mem, &rx);
+            let mut host = connect(&path, &mem, &rx);
+
+            assert!(vsock.reset());
+            assert!(!vsock.is_activated());
+            assert_eq!(host.read(&mut [0]).unwrap(), 0);
+            assert!(UnixStream::connect(&path).is_err());
+        }
+    }
 }

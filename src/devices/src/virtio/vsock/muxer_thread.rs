@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 #[cfg(windows)]
 use utils::windows::{AsRawFd, RawFd};
 
@@ -12,7 +12,7 @@ use super::muxer::{MuxerRx, push_packet};
 use super::muxer_rxq::{MuxerRxQ, rx_to_pkt};
 use super::packet::VsockPacket;
 use super::proxy::{NewProxyType, Proxy, ProxyRemoval, ProxyUpdate};
-use super::proxy_map::{ProxyKey, ProxyMap, RX_AVAILABLE_TOKEN};
+use super::proxy_map::{ProxyKey, ProxyMap, RX_AVAILABLE_TOKEN, STOP_TOKEN};
 use super::tsi_stream::TsiStreamProxy;
 
 use crate::virtio::InterruptTransport;
@@ -35,6 +35,7 @@ pub struct MuxerThread {
     reaper_sender: Sender<ProxyKey>,
     unix_ipc_port_map: HashMap<u32, (PathBuf, bool)>,
     rx_available_evt: EventFd,
+    stop_evt: EventFd,
     starved: Mutex<HashSet<u64>>,
 }
 
@@ -65,6 +66,7 @@ impl MuxerThread {
         reaper_sender: Sender<ProxyKey>,
         unix_ipc_port_map: HashMap<u32, (PathBuf, bool)>,
         rx_available_evt: EventFd,
+        stop_evt: EventFd,
     ) -> Self {
         MuxerThread {
             cid,
@@ -77,15 +79,17 @@ impl MuxerThread {
             reaper_sender,
             unix_ipc_port_map,
             rx_available_evt,
+            stop_evt,
             starved: Mutex::new(HashSet::new()),
         }
     }
 
-    pub fn run(self) {
+    /// Runs until `stop_evt` is written.
+    pub fn run(self) -> JoinHandle<()> {
         thread::Builder::new()
             .name("vsock muxer".into())
             .spawn(|| self.work())
-            .unwrap();
+            .unwrap()
     }
 
     fn drain_rxq(&self) -> bool {
@@ -293,6 +297,13 @@ impl MuxerThread {
         ) {
             error!("failed to register the rx-available event: {e:?}");
         }
+        self.epoll
+            .ctl(
+                ControlOperation::Add,
+                self.stop_evt.as_raw_fd(),
+                &EpollEvent::new(EventSet::IN, STOP_TOKEN),
+            )
+            .unwrap();
         let mut epoll_events = vec![EpollEvent::new(EventSet::empty(), 0); 32];
         loop {
             if self.drain_rxq() {
@@ -306,11 +317,13 @@ impl MuxerThread {
                 Ok(ev_cnt) => {
                     for ev in &epoll_events[0..ev_cnt] {
                         debug!("Event: ev.data={} ev.fd={:?}", ev.data(), ev.fd());
-                        if ev.data() == RX_AVAILABLE_TOKEN {
-                            let _ = self.rx_available_evt.read();
-                            self.resume_starved_proxies();
-                        } else {
-                            self.process_socket_event(ev, &mut thread_rng);
+                        match ev.data() {
+                            STOP_TOKEN => return,
+                            RX_AVAILABLE_TOKEN => {
+                                let _ = self.rx_available_evt.read();
+                                self.resume_starved_proxies();
+                            }
+                            _ => self.process_socket_event(ev, &mut thread_rng),
                         }
                     }
                 }
@@ -372,6 +385,7 @@ mod tests {
                 InterruptTransport::from_handler(Arc::new(NoopInterrupt)),
                 reaper_sender,
                 HashMap::new(),
+                EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap(),
                 EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap(),
             )
         }
