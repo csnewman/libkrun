@@ -238,13 +238,13 @@ implementation of IN/OUT/FLUSH/GET_ID/DISCARD/WRITE_ZEROES including the
 `sector.checked_mul(512)` overflow rejections — is unchanged and shared by all
 queue workers.
 
-Two small behavior changes inside the loop:
+Inside the loop:
 
-* **Batched completion signaling.** Today `complete_request()` signals an interrupt
-  per request. The worker instead counts completions and, after the drain loop,
-  makes a single `needs_notification()` check and one interrupt per batch (the
-  pattern already used by `process_read_completions()`). With `EVENT_IDX` the
-  per-queue `used_event` suppresses most of even that.
+* **Completion signaling is per request.** As before, the worker makes the
+  `needs_notification()` check after each request. Waiting until the queue is empty
+  would leave the guest idle meanwhile: a guest that keeps a queue full would only
+  learn of its completions once all of it had been served. With `EVENT_IDX` the
+  per-queue `used_event` suppresses most of the interrupts.
 * **Used-ring length for non-read requests.** Today the serialized write path
   reports `data_len + 1` even though only the 1 status byte is written into the
   device-writable region — an over-report the spec forbids (§2.7.8.2: the device
@@ -483,7 +483,6 @@ Expected gains (to be validated, §10):
   eventfd wakeups) at the price of in-queue serialization.
 * **Interrupt targeting**: per-queue vectors + guest affinity put completions on
   the submitting vCPU instead of a shared vector.
-* **Fewer wakeups**: batched completion signaling + `EVENT_IDX`.
 
 Known tradeoffs:
 
@@ -556,7 +555,7 @@ Commit series (each compiles, passes `cargo fmt`/clippy and tests; DCO +
    feature).
 2. `virtio/blk: support multiple request queues` — `num_queues` plumbing through
    `Block` (`Vec<QueueConfig>`, `F_MQ` feature, config field), per-queue
-   `BlockQueueWorker` with per-queue stop fds and batched completion signaling,
+   `BlockQueueWorker` with per-queue stop fds,
    `InterruptHandler::try_signal_queue` + `InterruptTransport` wrapper with the
    default shared fallback, queue-aware `reset()`. Default `num_queues = 1`.
 3. `virtio/pci: per-queue MSI-X vectors` — dynamic table size (1 + N, capped by

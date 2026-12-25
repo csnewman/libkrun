@@ -167,19 +167,15 @@ impl BlockQueueWorker {
 
     fn process_virtio_queues(&mut self) {
         let mem = self.mem.clone();
-        let mut completions = 0;
         loop {
             self.device_queue.queue.disable_notification(&mem).unwrap();
             while let Some(head) = self.device_queue.queue.pop(&mem) {
                 self.dispatch_request(&mem, head);
-                completions += 1;
+                self.signal_used_queue();
             }
             if !self.device_queue.queue.enable_notification(&mem).unwrap() {
                 break;
             }
-        }
-        if completions > 0 {
-            self.signal_used_queue();
         }
     }
 
@@ -626,6 +622,32 @@ mod tests {
             .unwrap();
         queue.avail.ring[0].set(0);
         queue.avail.idx.set(1);
+    }
+
+    #[test]
+    fn each_request_is_signalled_when_it_completes() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let queue = VirtQueue::new(GuestAddress(0), &mem, 16);
+        submit_read(&mem, &queue, GuestAddress(0), GuestAddress(0x1000), 0);
+        queue.avail.ring[1].set(0);
+        queue.avail.idx.set(2);
+        let interrupts = Arc::new(RecordingInterrupt::default());
+        let mut worker = BlockQueueWorker::new(
+            3,
+            DeviceQueue::new(
+                queue.create_queue(),
+                Arc::new(EventFd::new(EFD_NONBLOCK).unwrap()),
+            ),
+            InterruptTransport::from_handler(interrupts.clone()),
+            mem.clone(),
+            Arc::new(test_disk(false)),
+            EventFd::new(EFD_NONBLOCK).unwrap(),
+        );
+
+        worker.process_virtio_queues();
+
+        assert_eq!(queue.used.idx.get(), 2);
+        assert_eq!(interrupts.signalled_queues(), [3, 3]);
     }
 
     #[test]
