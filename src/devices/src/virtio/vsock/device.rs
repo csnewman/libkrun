@@ -7,15 +7,16 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use utils::byte_order;
 use utils::eventfd::EventFd;
-use vm_memory::GuestMemoryMmap;
+use vm_memory::{Bytes, GuestMemoryMmap};
 
 use super::super::{
-    ActivateError, ActivateResult, DeviceQueue, DeviceState, Queue as VirtQueue, QueueConfig,
-    VirtioDevice,
+    ActivateError, ActivateResult, DeviceQueue, DeviceState, PauseError, Queue as VirtQueue,
+    QueueConfig, VirtioDevice,
 };
 use super::TsiFlags;
 use super::muxer::VsockMuxer;
@@ -40,6 +41,10 @@ pub struct Vsock {
     pub(crate) muxer: VsockMuxer,
     pub(crate) queue_rx: Option<Arc<Mutex<VirtQueue>>>,
     pub(crate) queue_tx: Option<Arc<Mutex<VirtQueue>>>,
+    queue_ev: Option<VirtQueue>,
+    // Open (true) unless the device is paused for a snapshot: the muxer's
+    // threads and the proxies reach the queues themselves.
+    gate: Arc<AtomicBool>,
     // Queue events are stored separately for event handling.
     pub(crate) queue_events: Vec<Arc<EventFd>>,
     pub(crate) avail_features: u64,
@@ -71,6 +76,8 @@ impl Vsock {
             )?,
             queue_rx: None,
             queue_tx: None,
+            queue_ev: None,
+            gate: Arc::new(AtomicBool::new(true)),
             queue_events: Vec::new(),
             avail_features: AVAIL_FEATURES,
             acked_features: 0,
@@ -269,10 +276,11 @@ impl VirtioDevice for Vsock {
 
         // Extract queues from DeviceQueues and wrap in Arc<Mutex<>>.
         let mut queues_vec: Vec<VirtQueue> = queues.into_iter().map(|dq| dq.queue).collect();
-        // Note: EVQ (index 2) is currently unused, we just take it to maintain the vec.
-        let _evq = queues_vec.pop().unwrap();
-        let tx_queue = queues_vec.pop().unwrap();
-        let rx_queue = queues_vec.pop().unwrap();
+        self.queue_ev = queues_vec.pop();
+        let mut tx_queue = queues_vec.pop().unwrap();
+        let mut rx_queue = queues_vec.pop().unwrap();
+        tx_queue.set_snapshot_gate(self.gate.clone());
+        rx_queue.set_snapshot_gate(self.gate.clone());
 
         self.queue_tx = Some(Arc::new(Mutex::new(tx_queue)));
         self.queue_rx = Some(Arc::new(Mutex::new(rx_queue)));
@@ -289,5 +297,170 @@ impl VirtioDevice for Vsock {
 
     fn is_activated(&self) -> bool {
         self.device_state.is_activated()
+    }
+
+    fn reset(&mut self) -> bool {
+        if !self.muxer.reset() {
+            return false;
+        }
+        self.queue_rx = None;
+        self.queue_tx = None;
+        self.queue_ev = None;
+        for event in &self.queue_events {
+            while event.read().is_ok() {}
+        }
+        while self.activate_evt.read().is_ok() {}
+        self.acked_features = 0;
+        self.device_state = DeviceState::Inactive;
+        true
+    }
+
+    /// Closes the queues to the muxer's threads, which keep what they would
+    /// have delivered until the device resumes.
+    fn pause(&mut self) -> std::result::Result<Vec<DeviceQueue>, PauseError> {
+        let (Some(rx), Some(tx), Some(ev)) = (&self.queue_rx, &self.queue_tx, &self.queue_ev)
+        else {
+            return Err(PauseError::Failed("vsock queues are missing".into()));
+        };
+        self.gate.store(false, Ordering::Release);
+        // Taking each lock waits out a thread already delivering.
+        let rx = rx.lock().unwrap().copy();
+        let tx = tx.lock().unwrap().copy();
+        Ok([rx, tx, ev.copy()]
+            .into_iter()
+            .zip(self.queue_events.iter().cloned())
+            .map(|(queue, event)| DeviceQueue::new(queue, event))
+            .collect())
+    }
+
+    /// Opens the queues again after a snapshot. On a device restored from one,
+    /// whose peers' ends didn't survive, the guest is told the transport was
+    /// reset, which resets its connections.
+    fn resume(
+        &mut self,
+        mem: GuestMemoryMmap,
+        interrupt: InterruptTransport,
+        queues: Vec<DeviceQueue>,
+    ) -> ActivateResult {
+        if self.device_state.is_activated() {
+            self.gate.store(true, Ordering::Release);
+            for index in [RXQ_INDEX, TXQ_INDEX] {
+                let _ = self.queue_events[index].write(1);
+            }
+            return Ok(());
+        }
+        self.activate(mem.clone(), interrupt.clone(), queues)?;
+        let Some(ev) = self.queue_ev.as_mut() else {
+            return Err(ActivateError::BadActivate);
+        };
+        match ev.pop(&mem) {
+            Some(head) if head.is_write_only() => {
+                let reset = uapi::VIRTIO_VSOCK_EVENT_TRANSPORT_RESET.to_le_bytes();
+                if let Err(e) = mem.write_slice(&reset, head.addr) {
+                    error!("vsock: failed to write the transport reset event: {e:?}");
+                }
+                if let Err(e) = ev.add_used(&mem, head.index, reset.len() as u32) {
+                    error!("vsock: failed to queue the transport reset event: {e:?}");
+                }
+                interrupt.signal_used_queue();
+            }
+            _ => warn!("vsock: the guest has no event buffer for the transport reset"),
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use utils::eventfd::EFD_NONBLOCK;
+    use vm_memory::{Bytes, GuestAddress};
+
+    use super::*;
+    use crate::virtio::device::{InterruptHandler, InterruptType};
+    use crate::virtio::queue::VIRTQ_DESC_F_WRITE;
+    use crate::virtio::queue::tests::VirtQueue as TestQueue;
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    const GUEST_PORT: u32 = 1024;
+    const PACKETS: GuestAddress = GuestAddress(0x4000);
+    const PACKET_SIZE: u32 = 0x400;
+
+    struct NoopInterrupt;
+
+    impl InterruptHandler for NoopInterrupt {
+        fn try_signal(&self, _interrupt: InterruptType) -> Result<(), crate::Error> {
+            Ok(())
+        }
+    }
+
+    fn wait_for<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
+        let start = Instant::now();
+        loop {
+            if let Some(value) = attempt() {
+                return value;
+            }
+            assert!(start.elapsed() < TIMEOUT, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Activates the device as a driver whose receive buffers are empty.
+    fn activate(vsock: &mut Vsock, mem: &GuestMemoryMmap, rx: &TestQueue) {
+        for i in 0..rx.size() {
+            let addr = PACKETS.0 + u64::from(i) * u64::from(PACKET_SIZE);
+            mem.write_slice(&[0; PACKET_SIZE as usize], GuestAddress(addr))
+                .unwrap();
+            rx.dtable[usize::from(i)].set(addr, PACKET_SIZE, VIRTQ_DESC_F_WRITE, 0);
+            rx.avail.ring[usize::from(i)].set(i);
+        }
+        rx.avail.idx.set(rx.size());
+        let queues = [rx.create_queue(), VirtQueue::new(8), VirtQueue::new(8)]
+            .map(|queue| DeviceQueue::new(queue, Arc::new(EventFd::new(EFD_NONBLOCK).unwrap())));
+        let interrupt = InterruptTransport::from_handler(Arc::new(NoopInterrupt));
+        vsock
+            .activate(mem.clone(), interrupt, queues.into())
+            .unwrap();
+    }
+
+    /// Connects from the host, and returns once the guest has the request.
+    fn connect(path: &Path, mem: &GuestMemoryMmap, rx: &TestQueue) -> UnixStream {
+        let host = wait_for("the socket", || UnixStream::connect(path).ok());
+        host.set_read_timeout(Some(TIMEOUT)).unwrap();
+        // On macOS the guest is sent the time as well.
+        wait_for("the request", || {
+            (0..rx.used.idx.get())
+                .any(|i| {
+                    const OP_OFFSET: u64 = 30;
+                    let addr = PACKETS.0 + u64::from(i) * u64::from(PACKET_SIZE) + OP_OFFSET;
+                    mem.read_obj::<u16>(GuestAddress(addr)).unwrap() == uapi::VSOCK_OP_REQUEST
+                })
+                .then_some(())
+        });
+        host
+    }
+
+    #[test]
+    fn a_reset_closes_connections_and_the_next_activation_takes_new_ones() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x8000)]).unwrap();
+        let path = std::env::temp_dir().join(format!("krun-reset-{}", std::process::id()));
+        let ports = HashMap::from([(GUEST_PORT, (path.clone(), true))]);
+        let mut vsock = Vsock::new(3, None, Some(ports), TsiFlags::empty(), None, None).unwrap();
+
+        for start in [0, 0x1000] {
+            let rx = TestQueue::new(GuestAddress(start), &mem, 8);
+            activate(&mut vsock, &mem, &rx);
+            let mut host = connect(&path, &mem, &rx);
+
+            assert!(vsock.reset());
+            assert!(!vsock.is_activated());
+            assert_eq!(host.read(&mut [0]).unwrap(), 0);
+            assert!(UnixStream::connect(&path).is_err());
+        }
     }
 }
