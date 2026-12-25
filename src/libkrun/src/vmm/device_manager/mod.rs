@@ -11,7 +11,7 @@ pub mod irq;
 /// A device's name in a snapshot: its virtio name and how many devices of
 /// that name came before it, which a VM built again from the same
 /// configuration gives it again.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn snapshot_id<T>(registered: &[(String, T)], name: &str) -> String {
     let prefix = format!("{name}.");
     let n = registered

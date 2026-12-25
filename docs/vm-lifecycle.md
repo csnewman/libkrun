@@ -148,4 +148,4 @@ Building the `VmmBuilder` produces a `Vmm` instance:
   The VM stays paused until `resume()` is called.
   `VmmBuilder::restore(dir)` (`krun_vmm_builder_restore` in C) starts a VM from that directory. Give it the vCPUs, memory, payload and devices of the original, with the devices in the same order. They may use other file descriptors and sockets.
   Disk images are not part of the snapshot. Restore with their contents as they were when it was taken.
-  Snapshots are supported on x86_64 and aarch64 Linux, with the exceptions that apply to pause. A device that cannot be paused, such as virtio-fs, makes the call fail.
+  Snapshots are supported on x86_64 and aarch64 Linux and on macOS, with the exceptions that apply to pause. A device that cannot be paused, such as virtio-fs, makes the call fail.

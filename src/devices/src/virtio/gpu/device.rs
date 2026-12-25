@@ -8,7 +8,7 @@ use crossbeam_channel::bounded;
 use utils::eventfd::EventFd;
 use vm_memory::{ByteValued, GuestMemoryMmap, GuestRegionMmap};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::super::PauseError;
 use super::super::{
     ActivateError, ActivateResult, DeviceQueue, DeviceShm, DeviceState, Queue as VirtQueue,
@@ -62,7 +62,7 @@ pub struct Gpu<F> {
 }
 
 /// A copy of a queue's state, for the transport to save.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn copy_queue(queue: &VirtQueue, event: &Arc<EventFd>) -> DeviceQueue {
     let mut copy = VirtQueue::new(queue.get_max_size());
     copy.restore(&queue.snapshot());
@@ -306,7 +306,7 @@ impl<F: DisplayBackend + 'static> VirtioDevice for Gpu<F> {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn pause(&mut self) -> std::result::Result<Vec<DeviceQueue>, PauseError> {
         let (Some(worker), Some((control, event)), Some(cursor)) =
             (&self.worker, &self.control_queue, &self.cursor_queue)
