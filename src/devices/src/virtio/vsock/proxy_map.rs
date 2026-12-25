@@ -4,6 +4,7 @@ use std::sync::{Arc, LockResult, Mutex, MutexGuard, RwLock};
 use super::proxy::Proxy;
 
 pub(super) const RX_AVAILABLE_TOKEN: u64 = u64::MAX;
+pub(super) const STOP_TOKEN: u64 = u64::MAX - 1;
 
 pub(super) type ProxyMap = Arc<RwLock<ProxyTable>>;
 
@@ -60,8 +61,9 @@ impl ProxyTable {
     pub fn insert(&mut self, id: u64, proxy: Box<dyn Proxy>) -> ProxyKey {
         let token = self.next_token;
         // Never reuse a token: an event may still be queued after deregistration.
-        // The last value is reserved for RX queue notifications.
-        self.next_token = token.checked_add(1).expect("proxy tokens exhausted");
+        // The last values are reserved for events that aren't a proxy's.
+        assert!(token < STOP_TOKEN, "proxy tokens exhausted");
+        self.next_token = token + 1;
         let key = ProxyKey { id, token };
         let entry = ProxyEntry {
             key,
@@ -72,6 +74,11 @@ impl ProxyTable {
         }
         self.by_token.insert(token, id);
         key
+    }
+
+    pub fn clear(&mut self) {
+        self.by_token.clear();
+        self.by_id.clear();
     }
 
     pub fn remove(&mut self, key: ProxyKey) {
