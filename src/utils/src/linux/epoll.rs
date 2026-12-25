@@ -3,7 +3,8 @@
 
 use std::io;
 use std::ops::Deref;
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::Arc;
 
 use bitflags::bitflags;
 use libc::{
@@ -130,17 +131,21 @@ impl EpollEvent {
     }
 }
 
-/// Wrapper over epoll functionality.
+/// Wrapper over epoll functionality. Clones share one epoll instance.
 #[derive(Clone, Debug)]
 pub struct Epoll {
-    epoll_fd: RawFd,
+    epoll_fd: Arc<OwnedFd>,
 }
 
 impl Epoll {
     /// Create a new epoll file descriptor.
     pub fn new() -> io::Result<Self> {
         let epoll_fd = SyscallReturnCode(unsafe { epoll_create1(EPOLL_CLOEXEC) }).into_result()?;
-        Ok(Epoll { epoll_fd })
+        // Safe because we've just obtained the FD from the `epoll_create1` call above.
+        let epoll_fd = unsafe { OwnedFd::from_raw_fd(epoll_fd) };
+        Ok(Epoll {
+            epoll_fd: Arc::new(epoll_fd),
+        })
     }
 
     /// Wrapper for `libc::epoll_ctl`.
@@ -163,7 +168,7 @@ impl Epoll {
         // as well as a valid epoll_event structure. We also check the return value.
         SyscallReturnCode(unsafe {
             epoll_ctl(
-                self.epoll_fd,
+                self.epoll_fd.as_raw_fd(),
                 operation as i32,
                 fd,
                 event as *const EpollEvent as *mut epoll_event,
@@ -195,7 +200,7 @@ impl Epoll {
         // descriptors in the interest list. We also check the return value.
         let events_count = SyscallReturnCode(unsafe {
             epoll_wait(
-                self.epoll_fd,
+                self.epoll_fd.as_raw_fd(),
                 events.as_mut_ptr() as *mut epoll_event,
                 max_events as i32,
                 timeout,
@@ -209,17 +214,7 @@ impl Epoll {
 
 impl AsRawFd for Epoll {
     fn as_raw_fd(&self) -> RawFd {
-        self.epoll_fd
-    }
-}
-
-impl std::ops::Drop for Epoll {
-    fn drop(&mut self) {
-        // Safe because this fd is opened with `epoll_create` and we trust
-        // the kernel to give us a valid fd.
-        unsafe {
-            libc::close(self.epoll_fd);
-        }
+        self.epoll_fd.as_raw_fd()
     }
 }
 
@@ -228,6 +223,27 @@ mod tests {
     use super::*;
 
     use crate::eventfd::EventFd;
+
+    #[test]
+    fn a_clone_outlives_the_original() {
+        let epoll = Epoll::new().unwrap();
+        let mut clone = epoll.clone();
+        drop(epoll);
+
+        let event_fd = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        event_fd.write(1).unwrap();
+        let fd = event_fd.as_raw_fd();
+        clone
+            .ctl(
+                ControlOperation::Add,
+                fd,
+                &EpollEvent::new(EventSet::IN, fd as u64),
+            )
+            .unwrap();
+        let mut events = [EpollEvent::default()];
+        assert_eq!(clone.wait(1, 0, &mut events).unwrap(), 1);
+        assert_eq!(events[0].fd(), fd);
+    }
 
     #[test]
     fn test_event_ops() {
@@ -250,7 +266,6 @@ mod tests {
         const MAX_EVENTS: usize = 10;
 
         let mut epoll = Epoll::new().unwrap();
-        assert_eq!(epoll.epoll_fd, epoll.as_raw_fd());
 
         // Let's test different scenarios for `epoll_ctl()` and `epoll_wait()` functionality.
 
