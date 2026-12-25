@@ -117,6 +117,7 @@ The caller must ensure its guest kernel supports virtio-rtc before enabling it.
 - `ram_mib(size_mib)`: Guest physical memory size in MiB.
 - `payload(payload)`: The configured boot payload.
 - `devices(device_manager)`: The registered MMIO devices.
+- `restore(dir)`: Starts the VM from a snapshot instead of booting it (see below).
 - `split_irqchip(enabled)`: Configures interrupt controller mode on x86_64.
 - `invariant_tsc(enabled)`: Exposes the host's invariant TSC capability to x86_64
   guests when supported by KVM or WHP. Disabled by default, allowing Linux guests
@@ -140,3 +141,7 @@ Building the `VmmBuilder` produces a `Vmm` instance:
   Requests return `VmControlError::Disconnected` after the VMM is dropped or its event loop fails.
   The guest's clock is held while paused. On x86_64 Linux this applies to kvmclock, so a guest timing with the TSC sees the pause.
   Shutdown is supported on aarch64 macOS when `VmmBuilder::shutdown_support(true)` was enabled, and returns `VmControlError::Unsupported` elsewhere.
+- **Snapshots**. `VmmHandle::snapshot(dir)` (`krun_vmm_handle_snapshot` in C) pauses the VM and writes its memory, vCPUs and devices into a directory.
+  The VM stays paused until `resume()` is called.
+  `VmmBuilder::restore(dir)` (`krun_vmm_builder_restore` in C) starts a VM from that directory. Give it the vCPUs, memory, payload and devices of the original, with the devices in the same order. They may use other file descriptors and sockets.
+  Snapshots are supported on x86_64 and aarch64 Linux, with the exceptions that apply to pause. A device that cannot be paused, such as virtio-fs, makes the call fail.
