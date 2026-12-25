@@ -3957,6 +3957,28 @@
             "kind": "target_os",
             "value": "linux"
           }
+        },
+        {
+          "name": "set_blob_alignment",
+          "doc": [
+            " Whether to offer the guest `VIRTIO_GPU_F_BLOB_ALIGNMENT`, asking it",
+            " to size blobs in host pages, which is the default. A guest whose pages",
+            " are as large as the host's doesn't need it, and Mesa's Venus driver",
+            " before 26.2 doesn't size its blobs to it, so it can't create an",
+            " instance when the feature is offered."
+          ],
+          "receiver": "mut",
+          "params": [
+            {
+              "name": "enable",
+              "param_kind": "regular",
+              "type": "bool"
+            }
+          ],
+          "ret": {
+            "return_kind": "void"
+          },
+          "ffi_name": "krun_gpu_device_set_blob_alignment"
         }
       ],
       "cfg": {

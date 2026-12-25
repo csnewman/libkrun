@@ -1438,6 +1438,16 @@ KrunResult krun_gpu_device_set_drm_render_node(KrunGpuDevice handle, KrunPath pa
 typedef KrunResult (*krun_gpu_device_set_drm_render_node_fn)(KrunGpuDevice handle, KrunPath path, KrunError* err_out);
 #endif
 
+/**
+ * Whether to offer the guest `VIRTIO_GPU_F_BLOB_ALIGNMENT`, asking it
+ * to size blobs in host pages, which is the default. A guest whose pages
+ * are as large as the host's doesn't need it, and Mesa's Venus driver
+ * before 26.2 doesn't size its blobs to it, so it can't create an
+ * instance when the feature is offered.
+ */
+void krun_gpu_device_set_blob_alignment(KrunGpuDevice handle, bool enable);
+typedef void (*krun_gpu_device_set_blob_alignment_fn)(KrunGpuDevice handle, bool enable);
+
 void krun_gpu_device_destroy(KrunGpuDevice handle);
 typedef void (*krun_gpu_device_destroy_fn)(KrunGpuDevice handle);
 
