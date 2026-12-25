@@ -1166,8 +1166,7 @@ typedef void (*krun_vsock_device_destroy_fn)(KrunVsockDevice handle);
  * Create a new block device.
  *
  * Defaults to read-write (`read_only = false`), cached I/O (`direct_io = false`),
- * [`SyncMode::Relaxed`], and serialized reads and writes (`parallel_reads = false`,
- * `parallel_writes = false`).
+ * and [`SyncMode::Relaxed`].
  */
 KrunBlockDevice krun_block_device_new(KrunStr id, KrunPath disk_image_path, uint32_t format, KrunError* err_out);
 typedef KrunBlockDevice (*krun_block_device_new_fn)(KrunStr id, KrunPath disk_image_path, uint32_t format, KrunError* err_out);
@@ -1190,59 +1189,40 @@ void krun_block_device_set_sync_mode(KrunBlockDevice handle, uint32_t sync_mode)
 typedef void (*krun_block_device_set_sync_mode_fn)(KrunBlockDevice handle, uint32_t sync_mode);
 
 /**
- * Serve guest reads on a host thread pool with out-of-order completion.
+ * Set the number of virtio request queues (VIRTIO_BLK_F_MQ).
  *
- * Disabled by default. Flushes and discards stay on the device thread, and so do writes
- * unless [`set_parallel_writes`](Self::set_parallel_writes) is enabled.
- * The pool size is automatic unless overridden with [`set_read_pool_size`](Self::set_read_pool_size).
+ * Values are clamped to 1..=63. Queues only take effect for guests whose
+ * drivers negotiate multiqueue; other guests use the first queue.
  */
-void krun_block_device_set_parallel_reads(KrunBlockDevice handle, bool enabled);
-typedef void (*krun_block_device_set_parallel_reads_fn)(KrunBlockDevice handle, bool enabled);
+void krun_block_device_set_num_queues(KrunBlockDevice handle, size_t num_queues);
+typedef void (*krun_block_device_set_num_queues_fn)(KrunBlockDevice handle, size_t num_queues);
 
 /**
- * Set the requested number of worker threads for parallel reads and writes.
+ * Set whether each queue serves its requests through io_uring, so that it can have many in
+ * progress at once and doesn't copy their data.
  *
- * Only applies when parallel reads or writes are enabled. If the requested size is greater
- * than the available host parallelism, or it cannot be determined, they remain serialized.
- * Pass 0 to restore automatic pool sizing.
- */
-void krun_block_device_set_read_pool_size(KrunBlockDevice handle, uint32_t size);
-typedef void (*krun_block_device_set_read_pool_size_fn)(KrunBlockDevice handle, uint32_t size);
-
-/**
- * Serve guest writes on a host thread pool with out-of-order completion, straight from the
- * guest's buffers.
- *
- * Disabled by default. The pool is shared with parallel reads, and sized by
- * [`set_read_pool_size`](Self::set_read_pool_size). Flushes, discards, and write-zeroes wait for the
- * I/O in flight on the pool before they run.
- */
-void krun_block_device_set_parallel_writes(KrunBlockDevice handle, bool enabled);
-typedef void (*krun_block_device_set_parallel_writes_fn)(KrunBlockDevice handle, bool enabled);
-
-/**
- * Serve reads and writes on a raw image through io_uring, straight between the image and
- * guest memory, with a ring per queue.
- *
- * Disabled by default. Linux only, and raw images only: elsewhere, or where io_uring is
- * unavailable, the disk is served as without it, and so are requests that miss the
- * alignment direct I/O needs. Takes the place of the I/O pool.
+ * Disabled by default. It only has an effect on Linux, for raw images that can be accessed in
+ * blocks of 512 bytes, where the host allows io_uring. Requests complete in any order, as
+ * virtio-blk allows.
  */
 void krun_block_device_set_io_uring(KrunBlockDevice handle, bool enabled);
 typedef void (*krun_block_device_set_io_uring_fn)(KrunBlockDevice handle, bool enabled);
 
 /**
- * Set the number of request queues the device offers (VIRTIO_BLK_F_MQ), each served by
- * a worker thread of its own.
- *
- * Defaults to 1. Linux's driver uses at most one queue per vCPU; queues beyond that are
- * left unused, each with an idle worker thread. With parallel reads or writes enabled, the
- * queues share one I/O pool: more queues then help writes and direct I/O, but can slow
- * down cached reads.
- * 0 is taken as 1.
+ * No-op: the read pool was removed, and reads now run on the device's
+ * per-queue worker threads. Use [`set_num_queues`](Self::set_num_queues)
+ * to configure parallelism.
  */
-void krun_block_device_set_num_queues(KrunBlockDevice handle, uint16_t num_queues);
-typedef void (*krun_block_device_set_num_queues_fn)(KrunBlockDevice handle, uint16_t num_queues);
+void krun_block_device_set_parallel_reads(KrunBlockDevice handle, bool enabled);
+typedef void (*krun_block_device_set_parallel_reads_fn)(KrunBlockDevice handle, bool enabled);
+
+/**
+ * No-op: the read pool was removed, and reads now run on the device's
+ * per-queue worker threads. Use [`set_num_queues`](Self::set_num_queues)
+ * to configure parallelism.
+ */
+void krun_block_device_set_read_pool_size(KrunBlockDevice handle, uint32_t size);
+typedef void (*krun_block_device_set_read_pool_size_fn)(KrunBlockDevice handle, uint32_t size);
 
 void krun_block_device_destroy(KrunBlockDevice handle);
 typedef void (*krun_block_device_destroy_fn)(KrunBlockDevice handle);

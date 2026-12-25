@@ -3,8 +3,6 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::io::IsTerminal;
 use std::marker::PhantomData;
-#[cfg(feature = "blk")]
-use std::num::NonZeroUsize;
 #[cfg(all(any(feature = "net", feature = "gpu"), not(target_os = "windows")))]
 use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
@@ -1957,10 +1955,7 @@ pub struct BlockDevice {
     is_read_only: bool,
     direct_io: bool,
     sync_mode: SyncMode,
-    parallel_reads: bool,
-    parallel_writes: bool,
-    read_pool_size: Option<NonZeroUsize>,
-    num_queues: u16,
+    num_queues: usize,
     io_uring: bool,
 }
 
@@ -1970,8 +1965,7 @@ impl BlockDevice {
     /// Create a new block device.
     ///
     /// Defaults to read-write (`read_only = false`), cached I/O (`direct_io = false`),
-    /// [`SyncMode::Relaxed`], and serialized reads and writes (`parallel_reads = false`,
-    /// `parallel_writes = false`).
+    /// and [`SyncMode::Relaxed`].
     pub fn new(
         id: &str,
         disk_image_path: &Path,
@@ -1984,9 +1978,6 @@ impl BlockDevice {
             is_read_only: false,
             direct_io: false,
             sync_mode: SyncMode::default(),
-            parallel_reads: false,
-            parallel_writes: false,
-            read_pool_size: None,
             num_queues: 1,
             io_uring: false,
         })
@@ -2010,54 +2001,36 @@ impl BlockDevice {
         self.sync_mode = sync_mode;
     }
 
-    /// Serve guest reads on a host thread pool with out-of-order completion.
+    /// Set the number of virtio request queues (VIRTIO_BLK_F_MQ).
     ///
-    /// Disabled by default. Flushes and discards stay on the device thread, and so do writes
-    /// unless [`set_parallel_writes`](Self::set_parallel_writes) is enabled.
-    /// The pool size is automatic unless overridden with [`set_read_pool_size`](Self::set_read_pool_size).
-    pub fn set_parallel_reads(&mut self, enabled: bool) {
-        self.parallel_reads = enabled;
+    /// Values are clamped to 1..=63. Queues only take effect for guests whose
+    /// drivers negotiate multiqueue; other guests use the first queue.
+    pub fn set_num_queues(&mut self, num_queues: usize) {
+        self.num_queues = num_queues;
     }
 
-    /// Set the requested number of worker threads for parallel reads and writes.
+    /// Set whether each queue serves its requests through io_uring, so that it can have many in
+    /// progress at once and doesn't copy their data.
     ///
-    /// Only applies when parallel reads or writes are enabled. If the requested size is greater
-    /// than the available host parallelism, or it cannot be determined, they remain serialized.
-    /// Pass 0 to restore automatic pool sizing.
-    pub fn set_read_pool_size(&mut self, size: u32) {
-        self.read_pool_size = NonZeroUsize::new(size as usize);
-    }
-
-    /// Serve guest writes on a host thread pool with out-of-order completion, straight from the
-    /// guest's buffers.
-    ///
-    /// Disabled by default. The pool is shared with parallel reads, and sized by
-    /// [`set_read_pool_size`](Self::set_read_pool_size). Flushes, discards, and write-zeroes wait for the
-    /// I/O in flight on the pool before they run.
-    pub fn set_parallel_writes(&mut self, enabled: bool) {
-        self.parallel_writes = enabled;
-    }
-
-    /// Serve reads and writes on a raw image through io_uring, straight between the image and
-    /// guest memory, with a ring per queue.
-    ///
-    /// Disabled by default. Linux only, and raw images only: elsewhere, or where io_uring is
-    /// unavailable, the disk is served as without it, and so are requests that miss the
-    /// alignment direct I/O needs. Takes the place of the I/O pool.
+    /// Disabled by default. It only has an effect on Linux, for raw images that can be accessed in
+    /// blocks of 512 bytes, where the host allows io_uring. Requests complete in any order, as
+    /// virtio-blk allows.
     pub fn set_io_uring(&mut self, enabled: bool) {
         self.io_uring = enabled;
     }
 
-    /// Set the number of request queues the device offers (VIRTIO_BLK_F_MQ), each served by
-    /// a worker thread of its own.
-    ///
-    /// Defaults to 1. Linux's driver uses at most one queue per vCPU; queues beyond that are
-    /// left unused, each with an idle worker thread. With parallel reads or writes enabled, the
-    /// queues share one I/O pool: more queues then help writes and direct I/O, but can slow
-    /// down cached reads.
-    /// 0 is taken as 1.
-    pub fn set_num_queues(&mut self, num_queues: u16) {
-        self.num_queues = num_queues.max(1);
+    /// No-op: the read pool was removed, and reads now run on the device's
+    /// per-queue worker threads. Use [`set_num_queues`](Self::set_num_queues)
+    /// to configure parallelism.
+    pub fn set_parallel_reads(&mut self, enabled: bool) {
+        let _ = enabled;
+    }
+
+    /// No-op: the read pool was removed, and reads now run on the device's
+    /// per-queue worker threads. Use [`set_num_queues`](Self::set_num_queues)
+    /// to configure parallelism.
+    pub fn set_read_pool_size(&mut self, size: u32) {
+        let _ = size;
     }
 }
 
@@ -2074,7 +2047,12 @@ impl<'vmm> AttachDevice<'vmm> for BlockDevice {
     ) -> Result<(), ConfigurationError> {
         use devices::virtio::CacheType;
 
-        let block = devices::virtio::Block::new(
+        #[cfg(target_os = "linux")]
+        let uring_path =
+            (self.io_uring && self.format == DiskFormat::Raw).then(|| self.disk_image_path.clone());
+
+        #[cfg_attr(not(target_os = "linux"), expect(unused_mut))]
+        let mut block = devices::virtio::Block::new(
             self.id,
             None,
             CacheType::auto(&self.disk_image_path),
@@ -2083,13 +2061,15 @@ impl<'vmm> AttachDevice<'vmm> for BlockDevice {
             self.is_read_only,
             self.direct_io,
             self.sync_mode,
-            self.parallel_reads,
-            self.parallel_writes,
-            self.read_pool_size,
             self.num_queues,
-            self.io_uring,
         )
         .map_err(os_error("create the block device"))?;
+        #[cfg(target_os = "linux")]
+        if let Some(path) = uring_path {
+            block
+                .use_uring(&path, self.direct_io)
+                .map_err(os_error("open the disk image for io_uring"))?;
+        }
 
         let inner = Arc::new(Mutex::new(block));
         ctx.register(inner)

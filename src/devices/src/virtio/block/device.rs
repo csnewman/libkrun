@@ -9,7 +9,6 @@ use std::cmp;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::mem::size_of;
-use std::num::NonZeroUsize;
 #[cfg(target_os = "linux")]
 use std::os::linux::fs::MetadataExt;
 #[cfg(target_os = "macos")]
@@ -41,10 +40,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
 };
 
-use super::worker::{BlockWorker, SharedIoPool, resolve_pool_size};
+use super::worker::BlockQueueWorker;
 use super::{
     super::{ActivateResult, DeviceQueue, DeviceState, QueueConfig, TYPE_BLOCK, VirtioDevice},
-    Error, QUEUE_CONFIG, SECTOR_SHIFT, SECTOR_SIZE,
+    Error, MAX_NUM_QUEUES, QUEUE_SIZE, SECTOR_SHIFT, SECTOR_SIZE,
 };
 
 use crate::virtio::{
@@ -247,19 +246,18 @@ unsafe impl ByteValued for VirtioBlkConfig {}
 /// Virtio device for exposing block level read/write operations on a host file.
 pub struct Block {
     // Host file and properties.
-    disk: Option<DiskProperties>,
+    disk: Option<Arc<DiskProperties>>,
     cache_type: CacheType,
     disk_image: Arc<RwLock<FormatAccess<Box<dyn DynStorage>>>>,
     disk_image_id: Vec<u8>,
+    /// The raw image, if it's to be served through io_uring.
+    #[cfg(target_os = "linux")]
+    uring_file: Option<Arc<File>>,
     worker_threads: Vec<JoinHandle<DeviceQueue>>,
     worker_stopfds: Vec<EventFd>,
-    queue_config: Vec<QueueConfig>,
-    parallel_reads: bool,
-    parallel_writes: bool,
-    uring_file: Option<Arc<File>>,
-    pool_size: Option<NonZeroUsize>,
 
     // Virtio fields.
+    queue_config: Vec<QueueConfig>,
     pub(crate) avail_features: u64,
     pub(crate) acked_features: u64,
     config: VirtioBlkConfig,
@@ -286,29 +284,13 @@ impl Block {
         is_disk_read_only: bool,
         direct_io: bool,
         sync_mode: SyncMode,
-        parallel_reads: bool,
-        parallel_writes: bool,
-        pool_size: Option<NonZeroUsize>,
-        num_queues: u16,
-        io_uring: bool,
+        num_queues: usize,
     ) -> io::Result<Block> {
-        let num_queues = num_queues.max(1);
-        // A raw image is the disk byte for byte, so a ring can read and
-        // write its file directly; other formats go through imago.
-        let uring_file = if io_uring
-            && cfg!(target_os = "linux")
-            && matches!(disk_image_format, DiskFormat::Raw)
-        {
-            let mut options = OpenOptions::new();
-            options.read(true).write(!is_disk_read_only);
-            #[cfg(target_os = "linux")]
-            if direct_io {
-                options.custom_flags(libc::O_DIRECT);
-            }
-            Some(Arc::new(options.open(&disk_image_path)?))
-        } else {
-            None
-        };
+        let clamped = num_queues.clamp(1, MAX_NUM_QUEUES);
+        if clamped != num_queues {
+            warn!("Clamping block queue count from {num_queues} to {clamped}");
+        }
+
         let disk_image = OpenOptions::new()
             .read(true)
             .write(!is_disk_read_only)
@@ -369,11 +351,11 @@ impl Block {
             avail_features |= 1u64 << VIRTIO_BLK_F_RO;
         };
 
-        if num_queues > 1 {
+        if clamped > 1 {
             avail_features |= 1u64 << VIRTIO_BLK_F_MQ;
         }
 
-        let config = VirtioBlkConfig {
+        let mut config = VirtioBlkConfig {
             capacity: disk_properties.nsectors(),
             size_max: 0,
             // QUEUE_SIZE - 2
@@ -384,29 +366,61 @@ impl Block {
             max_write_zeroes_sectors: u32::MAX,
             max_write_zeroes_seg: 1,
             write_zeroes_may_unmap: 1,
-            num_queues,
             ..Default::default()
         };
+
+        if clamped > 1 {
+            config.num_queues = clamped as u16;
+        }
+
+        let worker_stopfds = (0..clamped)
+            .map(|_| EventFd::new(EFD_NONBLOCK))
+            .collect::<io::Result<Vec<_>>>()?;
 
         Ok(Block {
             id,
             partuuid,
             config,
-            disk: Some(disk_properties),
+            disk: Some(Arc::new(disk_properties)),
             cache_type,
             disk_image,
             disk_image_id,
+            #[cfg(target_os = "linux")]
+            uring_file: None,
+            queue_config: vec![QueueConfig::new(QUEUE_SIZE); clamped],
             avail_features,
             acked_features: 0u64,
             device_state: DeviceState::Inactive,
             worker_threads: Vec::new(),
-            worker_stopfds: Vec::new(),
-            queue_config: vec![QUEUE_CONFIG[0]; num_queues as usize],
-            parallel_reads,
-            parallel_writes,
-            uring_file,
-            pool_size,
+            worker_stopfds,
         })
+    }
+
+    /// Serves a raw image through io_uring, straight between its file and guest memory.
+    #[cfg(target_os = "linux")]
+    pub fn use_uring(&mut self, raw_image_path: &Path, direct_io: bool) -> io::Result<()> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(!self.is_read_only());
+        if direct_io {
+            options.custom_flags(libc::O_DIRECT);
+        }
+        self.uring_file = Some(Arc::new(options.open(raw_image_path)?));
+        Ok(())
+    }
+
+    fn stop_workers(&mut self) -> Vec<thread::Result<DeviceQueue>> {
+        // Each worker consumes its own stop event, so one fd is needed per worker:
+        // a single shared fd would let the first reader steal the stop signal of a
+        // worker that is still processing a kick, hanging this join.
+        // A paused device has no workers, and an event left for them would stop
+        // the next ones.
+        for (_, stopfd) in self.worker_threads.iter().zip(&self.worker_stopfds) {
+            let _ = stopfd.write(1);
+        }
+        self.worker_threads
+            .drain(..)
+            .map(JoinHandle::join)
+            .collect()
     }
 
     /// Provides the ID of this block device.
@@ -492,59 +506,49 @@ impl VirtioDevice for Block {
             panic!("virtio_blk: worker threads already exist");
         }
 
-        if queues.len() != self.queue_config.len() {
+        let num_queues = self.queue_config.len();
+        if queues.len() != num_queues {
             error!(
-                "Cannot perform activate. Expected {} queue(s)",
-                self.queue_config.len()
+                "Cannot perform activate. Expected {} queue(s), got {}",
+                num_queues,
+                queues.len()
             );
             return Err(ActivateError::BadActivate);
         }
 
-        // One pool for all the queues, so that more queues don't mean more
-        // threads competing for the host's CPUs.
-        let pool = if self.parallel_reads || self.parallel_writes {
-            let disk = DiskProperties::new(
-                Arc::clone(&self.disk_image),
-                self.disk_image_id.clone(),
-                self.cache_type,
-            )
-            .map_err(|_| ActivateError::BadActivate)?;
-            resolve_pool_size(
-                self.pool_size,
-                thread::available_parallelism().ok().map(|n| n.get()),
-            )
-            .map(|size| Arc::new(SharedIoPool::new(size, disk, mem.clone())))
-        } else {
-            None
-        };
-
-        for (index, blk_q) in queues.into_iter().enumerate() {
-            let disk = match self.disk.take() {
-                Some(d) => d,
-                None => DiskProperties::new(
+        let disk = match self.disk.take() {
+            Some(d) => d,
+            None => Arc::new(
+                DiskProperties::new(
                     Arc::clone(&self.disk_image),
                     self.disk_image_id.clone(),
                     self.cache_type,
                 )
                 .map_err(|_| ActivateError::BadActivate)?,
-            };
-            let stopfd = EventFd::new(EFD_NONBLOCK).map_err(|_| ActivateError::BadActivate)?;
-            let worker = BlockWorker::new(
-                blk_q,
-                // That queue's interrupt alone: the others' would find
-                // nothing new in their used rings.
-                interrupt.for_queue(index),
-                mem.clone(),
-                disk,
-                stopfd.try_clone().unwrap(),
-                self.parallel_reads,
-                self.parallel_writes,
-                pool.clone(),
-                self.uring_file.clone(),
-            );
-            self.worker_stopfds.push(stopfd);
-            self.worker_threads.push(worker.run());
-        }
+            ),
+        };
+
+        self.worker_threads = queues
+            .into_iter()
+            .zip(self.worker_stopfds.iter())
+            .enumerate()
+            .map(|(queue_index, (device_queue, stopfd))| {
+                #[cfg_attr(not(target_os = "linux"), expect(unused_mut))]
+                let mut worker = BlockQueueWorker::new(
+                    queue_index as u16,
+                    device_queue,
+                    interrupt.for_queue(queue_index),
+                    mem.clone(),
+                    Arc::clone(&disk),
+                    stopfd.try_clone().unwrap(),
+                );
+                #[cfg(target_os = "linux")]
+                if let Some(file) = &self.uring_file {
+                    worker.use_uring(Arc::clone(file));
+                }
+                worker.run()
+            })
+            .collect();
 
         self.device_state = DeviceState::Activated(mem, interrupt);
         Ok(())
@@ -553,25 +557,15 @@ impl VirtioDevice for Block {
     /// Stops the workers, which first finish what they have in flight, and
     /// takes their queues back.
     fn pause(&mut self) -> std::result::Result<Vec<DeviceQueue>, PauseError> {
-        for stopfd in self.worker_stopfds.drain(..) {
-            let _ = stopfd.write(1);
-        }
-        self.worker_threads
-            .drain(..)
-            .map(|worker| {
-                worker
-                    .join()
-                    .map_err(|e| PauseError::Failed(format!("block worker: {e:?}")))
-            })
+        self.stop_workers()
+            .into_iter()
+            .map(|queue| queue.map_err(|e| PauseError::Failed(format!("block worker: {e:?}"))))
             .collect()
     }
 
     fn reset(&mut self) -> bool {
-        for stopfd in self.worker_stopfds.drain(..) {
-            let _ = stopfd.write(1);
-        }
-        for worker in self.worker_threads.drain(..) {
-            if let Err(e) = worker.join() {
+        for queue in self.stop_workers() {
+            if let Err(e) = queue {
                 error!("error waiting for worker thread: {e:?}");
             }
         }
@@ -589,6 +583,54 @@ mod tests {
         let file = tempfile().expect("create backing file");
         file.set_len(SECTOR_SIZE).expect("size backing file");
         file
+    }
+
+    fn block_with_num_queues(num_queues: usize) -> Block {
+        let backing = NamedTempFile::new().expect("create backing file");
+        backing
+            .as_file()
+            .set_len(0x10000)
+            .expect("size backing file");
+
+        Block::new(
+            "queue-count".to_string(),
+            None,
+            CacheType::Unsafe,
+            backing.path().to_path_buf(),
+            DiskFormat::Raw,
+            false,
+            false,
+            SyncMode::None,
+            num_queues,
+        )
+        .expect("create block device")
+    }
+
+    #[test]
+    fn queue_count_controls_multiqueue_feature_and_config() {
+        for (num_queues, clamped) in [(1, 1), (0, 1), (2, 2), (MAX_NUM_QUEUES + 1, MAX_NUM_QUEUES)]
+        {
+            let block = block_with_num_queues(num_queues);
+
+            assert_eq!(
+                block.queue_config().len(),
+                clamped,
+                "unexpected queue count for {num_queues}"
+            );
+            let mut config_num_queues = [0u8; 2];
+            block.read_config(34, &mut config_num_queues);
+            assert_eq!(
+                u16::from_le_bytes(config_num_queues),
+                if clamped > 1 { clamped as u16 } else { 0 },
+                "unexpected num_queues config for {num_queues}"
+            );
+            let multiqueue = 1u64 << VIRTIO_BLK_F_MQ;
+            assert_eq!(
+                block.avail_features() & multiqueue,
+                if clamped > 1 { multiqueue } else { 0 },
+                "unexpected VIRTIO_BLK_F_MQ for {num_queues}"
+            );
+        }
     }
 
     #[test]
@@ -615,55 +657,6 @@ mod tests {
             &image_id,
             &long_id.as_bytes()[..VIRTIO_BLK_ID_BYTES as usize]
         );
-    }
-
-    fn block_with_queues(num_queues: u16) -> Block {
-        let backing = NamedTempFile::new().expect("create backing file");
-        backing
-            .as_file()
-            .set_len(SECTOR_SIZE)
-            .expect("size backing file");
-        Block::new(
-            "test".to_string(),
-            None,
-            CacheType::Unsafe,
-            backing.path().to_path_buf(),
-            DiskFormat::Raw,
-            false,
-            false,
-            SyncMode::default(),
-            false,
-            false,
-            None,
-            num_queues,
-            false,
-        )
-        .expect("create block device")
-    }
-
-    #[test]
-    fn single_queue_does_not_offer_multiqueue() {
-        let block = block_with_queues(1);
-
-        assert_eq!(block.queue_config().len(), 1);
-        assert_eq!(block.avail_features() & (1u64 << VIRTIO_BLK_F_MQ), 0);
-    }
-
-    #[test]
-    fn multiple_queues_are_offered_with_multiqueue() {
-        let block = block_with_queues(4);
-
-        assert_eq!(block.queue_config().len(), 4);
-        assert_ne!(block.avail_features() & (1u64 << VIRTIO_BLK_F_MQ), 0);
-        assert_eq!({ block.config.num_queues }, 4);
-    }
-
-    #[test]
-    fn zero_queues_is_one_queue() {
-        let block = block_with_queues(0);
-
-        assert_eq!(block.queue_config().len(), 1);
-        assert_eq!({ block.config.num_queues }, 1);
     }
 
     #[test]
