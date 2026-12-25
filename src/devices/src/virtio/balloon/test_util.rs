@@ -20,7 +20,7 @@ struct UsedQueueSignal(AtomicBool);
 
 impl InterruptHandler for UsedQueueSignal {
     fn try_signal(&self, interrupt: InterruptType) -> std::result::Result<(), crate::Error> {
-        if let InterruptType::UsedQueue = interrupt {
+        if let InterruptType::UsedQueue(_) = interrupt {
             self.0.store(true, Ordering::SeqCst);
         }
         Ok(())
