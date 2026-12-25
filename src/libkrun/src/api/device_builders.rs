@@ -20,9 +20,12 @@ use std::sync::atomic::AtomicI32;
 use std::sync::{Arc, Mutex};
 
 use crate::vmm::Vmm;
-#[cfg(all(
-    target_arch = "x86_64",
-    any(target_os = "linux", target_os = "windows")
+#[cfg(any(
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ),
+    all(target_arch = "aarch64", target_os = "linux")
 ))]
 use crate::vmm::builder::attach_pci_device;
 use crate::vmm::builder::{attach_mmio_device, setup_terminal_raw_mode};
@@ -146,9 +149,12 @@ impl<'ctx, 'vmm> AttachContext<'ctx, 'vmm> {
         }
     }
 
-    #[cfg(all(
-        target_arch = "x86_64",
-        any(target_os = "linux", target_os = "windows")
+    #[cfg(any(
+        all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        ),
+        all(target_arch = "aarch64", target_os = "linux")
     ))]
     pub(crate) fn new_pci(
         vmm: &'ctx mut Vmm,
@@ -414,11 +420,15 @@ pub struct MmioDeviceManager<'vmm> {
 
 /// Device manager using the modern virtio-pci transport.
 ///
-/// Available on x86_64 Linux and Windows hosts. The VM must enable ACPI with
-/// [`VmmBuilder::acpi`](crate::api::vmm_builder::VmmBuilder::acpi).
-#[cfg(all(
-    target_arch = "x86_64",
-    any(target_os = "linux", target_os = "windows")
+/// Available on x86_64 Linux and Windows hosts, where the VM must enable ACPI
+/// with [`VmmBuilder::acpi`](crate::api::vmm_builder::VmmBuilder::acpi), and on
+/// aarch64 Linux hosts, where the device tree describes the PCI host bridge.
+#[cfg(any(
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ),
+    all(target_arch = "aarch64", target_os = "linux")
 ))]
 #[derive(Default)]
 pub struct PciDeviceManager<'vmm> {
@@ -476,14 +486,17 @@ impl sealed::Sealed for MmioDeviceManager<'_> {
     ffier::export(
         send,
         invariant('vmm),
-        cfg = "all(target_arch = \"x86_64\", any(target_os = \"linux\", target_os = \"windows\"))"
+        cfg = "any(all(target_arch = \"x86_64\", any(target_os = \"linux\", target_os = \"windows\")), all(target_arch = \"aarch64\", target_os = \"linux\"))"
     )
 )]
 #[cfg_attr(
     not(feature = "ffi"),
-    cfg(all(
-        target_arch = "x86_64",
-        any(target_os = "linux", target_os = "windows")
+    cfg(any(
+        all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        ),
+        all(target_arch = "aarch64", target_os = "linux")
     ))
 )]
 impl<'vmm> PciDeviceManager<'vmm> {
@@ -495,14 +508,17 @@ impl<'vmm> PciDeviceManager<'vmm> {
 #[cfg_attr(
     feature = "ffi",
     ffier::export(
-        cfg = "all(target_arch = \"x86_64\", any(target_os = \"linux\", target_os = \"windows\"))"
+        cfg = "any(all(target_arch = \"x86_64\", any(target_os = \"linux\", target_os = \"windows\")), all(target_arch = \"aarch64\", target_os = \"linux\"))"
     )
 )]
 #[cfg_attr(
     not(feature = "ffi"),
-    cfg(all(
-        target_arch = "x86_64",
-        any(target_os = "linux", target_os = "windows")
+    cfg(any(
+        all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        ),
+        all(target_arch = "aarch64", target_os = "linux")
     ))
 )]
 impl<'vmm> DeviceManager<'vmm> for PciDeviceManager<'vmm> {
@@ -511,9 +527,12 @@ impl<'vmm> DeviceManager<'vmm> for PciDeviceManager<'vmm> {
     }
 }
 
-#[cfg(all(
-    target_arch = "x86_64",
-    any(target_os = "linux", target_os = "windows")
+#[cfg(any(
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ),
+    all(target_arch = "aarch64", target_os = "linux")
 ))]
 impl sealed::Sealed for PciDeviceManager<'_> {
     fn requirements(&self) -> Vec<DeviceRequirements> {
