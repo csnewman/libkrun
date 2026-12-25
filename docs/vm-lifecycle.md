@@ -91,6 +91,9 @@ Create an `MmioDeviceManager` with `MmioDeviceManager::new()` (C API: `krun_mmio
 - **Acceleration & GUI**: `GpuDevice` (Venus / native context) and `InputDevice` (mouse/keyboard).
 - **vhost-user**: `VhostUserDevice` for external virtio backends (RNG, RTC, GPU, Sound, CAN, Media).
 - **Utilities**: `RngDevice` (virtio-rng) and `BalloonDevice` (virtio-balloon page reporting).
+- **Memory hotplug**: `MemDevice` (virtio-mem) lets a guest's memory grow and shrink while it
+  runs, on Linux hosts. Take a `MemDeviceHandle` with `handle()` before adding the
+  device, and resize with `set_requested_mib()`. The guest kernel needs a virtio-mem driver.
 - **RTC**: on x86_64 and aarch64 Linux/KVM, add `RtcDevice::new()?` to the device manager to
   enable virtio-rtc. It offers a UTC clock with an alarm, a TAI clock and a
   monotonic clock, which a compatible guest driver exposes as PTP clocks and
