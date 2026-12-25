@@ -73,6 +73,11 @@ pub trait NetBackend {
     fn try_finish_write(&mut self, hdr_len: usize, buf: &[u8]) -> Result<(), WriteError>;
     fn raw_socket_fd(&self) -> RawFd;
 
+    /// Follows the features of a driver that takes over the connection.
+    fn set_vnet_features(&mut self, _vnet_features: u64) -> Result<(), ConnectError> {
+        Ok(())
+    }
+
     /// Delay in microseconds before retrying after NothingWritten.
     /// Returns 0 if no delay-based retry is needed (e.g. on Linux where
     /// EAGAIN + EPOLLET handles retries via writable events).

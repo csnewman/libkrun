@@ -15,6 +15,8 @@ use crate::virtio::{
 
 use super::backend::{ReadError, WriteError};
 use super::worker::NetWorker;
+#[cfg(unix)]
+use super::worker::NetWorkerHandle;
 
 #[cfg(windows)]
 use super::unixstream::Unixstream;
@@ -97,6 +99,11 @@ pub struct Net {
     worker_socket: Option<OwnedSocket>,
     #[cfg(windows)]
     worker: Option<NetWorker>,
+    #[cfg(unix)]
+    worker: Option<NetWorkerHandle>,
+    /// The worker that a reset stopped, which the next activation runs again.
+    #[cfg(unix)]
+    stopped_worker: Option<Box<NetWorker>>,
 }
 
 impl Net {
@@ -129,8 +136,9 @@ impl Net {
             config,
             #[cfg(windows)]
             worker_socket: None,
-            #[cfg(windows)]
             worker: None,
+            #[cfg(unix)]
+            stopped_worker: None,
         })
     }
 
@@ -244,16 +252,29 @@ impl VirtioDevice for Net {
 
         #[cfg(not(windows))]
         {
-            match NetWorker::new(
-                rx_q,
-                tx_q,
-                interrupt.clone(),
-                mem.clone(),
-                self.acked_features,
-                &self.cfg_backend,
-            ) {
+            let worker = match self.stopped_worker.take() {
+                Some(mut worker) => worker
+                    .set_queues(
+                        rx_q,
+                        tx_q,
+                        interrupt.clone(),
+                        mem.clone(),
+                        self.acked_features,
+                    )
+                    .map(|()| worker),
+                None => NetWorker::new(
+                    rx_q,
+                    tx_q,
+                    interrupt.clone(),
+                    mem.clone(),
+                    self.acked_features,
+                    &self.cfg_backend,
+                )
+                .map(Box::new),
+            };
+            match worker {
                 Ok(worker) => {
-                    worker.run();
+                    self.worker = Some(worker.run());
                     self.device_state = DeviceState::Activated(mem, interrupt);
                     Ok(())
                 }
@@ -278,11 +299,129 @@ impl VirtioDevice for Net {
             if let Some(worker) = self.worker.take() {
                 worker.stop();
             }
-            self.acked_features = 0;
-            self.device_state = DeviceState::Inactive;
-            true
         }
         #[cfg(not(windows))]
-        false
+        {
+            if let Some(worker) = self.worker.take() {
+                match worker.stop() {
+                    Ok(worker) => self.stopped_worker = Some(worker),
+                    Err(_) => {
+                        error!("virtio-net ({}) worker panicked", self.id());
+                        return false;
+                    }
+                }
+            }
+        }
+        self.acked_features = 0;
+        self.device_state = DeviceState::Inactive;
+        true
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #[cfg(target_os = "linux")]
+    use std::io::Read;
+    use std::os::unix::net::UnixDatagram;
+    #[cfg(target_os = "linux")]
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    #[cfg(target_os = "linux")]
+    use std::thread;
+    use std::time::Duration;
+
+    use utils::eventfd::{EFD_NONBLOCK, EventFd};
+    use vm_memory::{Bytes, GuestAddress};
+
+    use super::*;
+    use crate::virtio::Queue;
+    use crate::virtio::device::{InterruptHandler, InterruptType};
+    use crate::virtio::net::VNET_HDR_LEN;
+    use crate::virtio::queue::tests::VirtQueue as TestQueue;
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    const FRAME: GuestAddress = GuestAddress(0x10000);
+
+    struct NoopInterrupt;
+
+    impl InterruptHandler for NoopInterrupt {
+        fn try_signal(&self, _interrupt: InterruptType) -> std::result::Result<(), DeviceError> {
+            Ok(())
+        }
+    }
+
+    fn net(backend: VirtioNetBackend) -> Net {
+        Net::new("net0".into(), backend, [2, 0, 0, 0, 0, 1], 0).unwrap()
+    }
+
+    /// Activates the device as a driver that sends one frame.
+    fn activate_and_send(net: &mut Net, mem: &GuestMemoryMmap, ring: &TestQueue, payload: &[u8]) {
+        let len = VNET_HDR_LEN + payload.len();
+        mem.write_slice(payload, GuestAddress(FRAME.0 + VNET_HDR_LEN as u64))
+            .unwrap();
+        ring.dtable[0].set(FRAME.0, len as u32, 0, 0);
+        ring.avail.ring[0].set(0);
+        ring.avail.idx.set(1);
+        let events = [(); 2].map(|()| Arc::new(EventFd::new(EFD_NONBLOCK).unwrap()));
+        let queues = vec![
+            DeviceQueue::new(Queue::new(8), events[0].clone()),
+            DeviceQueue::new(ring.create_queue(), events[1].clone()),
+        ];
+        let interrupt = InterruptTransport::from_handler(Arc::new(NoopInterrupt));
+        net.activate(mem.clone(), interrupt, queues).unwrap();
+        events[1].write(1).unwrap();
+    }
+
+    #[test]
+    fn a_reset_device_sends_on_the_same_connection_when_activated_again() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x30000)]).unwrap();
+        let (socket, peer) = UnixDatagram::pair().unwrap();
+        peer.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut net = net(VirtioNetBackend::UnixgramFd(socket.into(), false));
+        let mut received = [0; 128];
+
+        for (activation, start) in [0, 0x1000].into_iter().enumerate() {
+            let ring = TestQueue::new(GuestAddress(start), &mem, 8);
+            let payload = [activation as u8 + 1; 64];
+            activate_and_send(&mut net, &mem, &ring, &payload);
+            let len = peer.recv(&mut received).unwrap();
+            assert_eq!(received[..len], payload);
+
+            assert!(net.reset());
+            assert!(!net.is_activated());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_frame_that_a_reset_interrupts_is_finished_before_the_next_one() {
+        use nix::sys::socket::{setsockopt, sockopt};
+
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x30000)]).unwrap();
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let control = socket.try_clone().unwrap();
+        let mut net = net(VirtioNetBackend::UnixstreamFd(socket.into()));
+        let mut expected = Vec::new();
+
+        for (activation, len) in [64, 65500, 65500].into_iter().enumerate() {
+            let ring = TestQueue::new(GuestAddress(activation as u64 * 0x1000), &mem, 8);
+            let payload = vec![activation as u8 + 1; len];
+            expected.extend_from_slice(&(len as u32).to_be_bytes());
+            expected.extend_from_slice(&payload);
+            activate_and_send(&mut net, &mem, &ring, &payload);
+            if activation < 2 {
+                while ring.used.idx.get() == 0 {
+                    thread::yield_now();
+                }
+                assert!(net.reset());
+                // Connecting enlarged the buffer. Leave no room for a whole frame.
+                setsockopt(&control, sockopt::SndBuf, &4096).unwrap();
+            }
+        }
+
+        let mut received = vec![0; expected.len()];
+        peer.read_exact(&mut received).unwrap();
+        assert!(received == expected);
     }
 }

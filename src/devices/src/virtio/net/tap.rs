@@ -43,20 +43,6 @@ impl Tap {
 
         req.ifr_ifru.ifru_flags = IFF_TAP as i16 | IFF_NO_PI as i16 | IFF_VNET_HDR as i16;
 
-        let mut offload_flags: u64 = 0;
-        if (vnet_features & (1 << VIRTIO_NET_F_GUEST_CSUM)) != 0 {
-            offload_flags |= TUN_F_CSUM as u64;
-        }
-        if (vnet_features & (1 << VIRTIO_NET_F_GUEST_TSO4)) != 0 {
-            offload_flags |= TUN_F_TSO4 as u64;
-        }
-        if (vnet_features & (1 << VIRTIO_NET_F_GUEST_TSO6)) != 0 {
-            offload_flags |= TUN_F_TSO6 as u64;
-        }
-        if (vnet_features & (1 << VIRTIO_NET_F_GUEST_UFO)) != 0 {
-            offload_flags |= TUN_F_UFO as u64;
-        }
-
         unsafe {
             if let Err(err) = tunsetiff(fd.as_raw_fd(), &mut req as *mut _ as *mut _) {
                 return Err(ConnectError::TunSetIff(io::Error::from(err)));
@@ -65,10 +51,6 @@ impl Tap {
             // TODO(slp): replace hardcoded vnet size with cons
             if let Err(err) = tunsetvnethdrsz(fd.as_raw_fd(), &12) {
                 return Err(ConnectError::TunSetVnetHdrSz(io::Error::from(err)));
-            }
-
-            if let Err(err) = tunsetoffload(fd.as_raw_fd(), offload_flags) {
-                return Err(ConnectError::TunSetOffload(io::Error::from(err)));
             }
         }
 
@@ -84,7 +66,9 @@ impl Tap {
             Err(e) => error!("couldn't obtain fd flags id={fd:?}, err={e}"),
         };
 
-        Ok(Self { fd })
+        let mut tap = Self { fd };
+        tap.set_vnet_features(vnet_features)?;
+        Ok(tap)
     }
 }
 
@@ -124,5 +108,25 @@ impl NetBackend for Tap {
 
     fn raw_socket_fd(&self) -> RawFd {
         self.fd.as_raw_fd()
+    }
+
+    fn set_vnet_features(&mut self, vnet_features: u64) -> Result<(), ConnectError> {
+        let mut offload_flags: u64 = 0;
+        if (vnet_features & (1 << VIRTIO_NET_F_GUEST_CSUM)) != 0 {
+            offload_flags |= TUN_F_CSUM as u64;
+        }
+        if (vnet_features & (1 << VIRTIO_NET_F_GUEST_TSO4)) != 0 {
+            offload_flags |= TUN_F_TSO4 as u64;
+        }
+        if (vnet_features & (1 << VIRTIO_NET_F_GUEST_TSO6)) != 0 {
+            offload_flags |= TUN_F_TSO6 as u64;
+        }
+        if (vnet_features & (1 << VIRTIO_NET_F_GUEST_UFO)) != 0 {
+            offload_flags |= TUN_F_UFO as u64;
+        }
+
+        unsafe { tunsetoffload(self.fd.as_raw_fd(), offload_flags) }
+            .map_err(|err| ConnectError::TunSetOffload(io::Error::from(err)))?;
+        Ok(())
     }
 }
