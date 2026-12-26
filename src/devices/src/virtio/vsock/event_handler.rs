@@ -62,7 +62,7 @@ impl Vsock {
         raise_irq
     }
 
-    fn handle_evq_event(&mut self, event: &EpollEvent) -> bool {
+    pub(crate) fn handle_evq_event(&mut self, event: &EpollEvent) -> bool {
         debug!("event queue event");
 
         let event_set = event.event_set();
@@ -74,6 +74,8 @@ impl Vsock {
         if let Err(e) = self.queue_events[EVQ_INDEX].read() {
             error!("Failed to consume vsock evq event: {e:?}");
         }
+        // The guest gives back the buffer of an event that it has handled.
+        self.open_queues();
         false
     }
 
@@ -113,6 +115,19 @@ impl Vsock {
             )
             .unwrap_or_else(|e| {
                 error!("Failed to register vsock txq with event manager: {e:?}");
+            });
+
+        event_manager
+            .register(
+                self.queue_events[EVQ_INDEX].as_raw_fd(),
+                EpollEvent::new(
+                    EventSet::IN,
+                    self.queue_events[EVQ_INDEX].as_raw_fd() as u64,
+                ),
+                self_subscriber.clone(),
+            )
+            .unwrap_or_else(|e| {
+                error!("Failed to register vsock evq with event manager: {e:?}");
             });
 
         event_manager

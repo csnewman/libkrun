@@ -45,6 +45,9 @@ pub struct Vsock {
     // Open (true) unless the device is paused for a snapshot: the muxer's
     // threads and the proxies reach the queues themselves.
     gate: Arc<AtomicBool>,
+    // How many event buffers the guest has available once it has handled a
+    // transport reset, until which the RX and TX queues stay closed.
+    buffers_after_reset: Option<u16>,
     // Queue events are stored separately for event handling.
     pub(crate) queue_events: Vec<Arc<EventFd>>,
     pub(crate) avail_features: u64,
@@ -78,6 +81,7 @@ impl Vsock {
             queue_tx: None,
             queue_ev: None,
             gate: Arc::new(AtomicBool::new(true)),
+            buffers_after_reset: None,
             queue_events: Vec::new(),
             avail_features: AVAIL_FEATURES,
             acked_features: 0,
@@ -93,6 +97,50 @@ impl Vsock {
 
     pub fn cid(&self) -> u64 {
         self.cid
+    }
+
+    /// Opens the RX and TX queues, unless the guest has yet to handle a
+    /// transport reset.
+    pub(crate) fn open_queues(&mut self) {
+        let DeviceState::Activated(mem, _) = &self.device_state else {
+            return;
+        };
+        if let (Some(buffers), Some(ev)) = (self.buffers_after_reset, &self.queue_ev)
+            && ev.len(mem) < buffers
+        {
+            return;
+        }
+        self.buffers_after_reset = None;
+        self.gate.store(true, Ordering::Release);
+        for index in [RXQ_INDEX, TXQ_INDEX] {
+            let _ = self.queue_events[index].write(1);
+        }
+    }
+
+    /// Tells the guest that the transport was reset, and returns whether it
+    /// has a buffer for that.
+    fn send_transport_reset(
+        &mut self,
+        mem: &GuestMemoryMmap,
+        interrupt: &InterruptTransport,
+    ) -> bool {
+        let Some(ev) = self.queue_ev.as_mut() else {
+            return false;
+        };
+        let head = match ev.pop(mem) {
+            Some(head) if head.is_write_only() => head,
+            _ => return false,
+        };
+        let reset = uapi::VIRTIO_VSOCK_EVENT_TRANSPORT_RESET.to_le_bytes();
+        if let Err(e) = mem.write_slice(&reset, head.addr) {
+            error!("vsock: failed to write the transport reset event: {e:?}");
+        }
+        if let Err(e) = ev.add_used(mem, head.index, reset.len() as u32) {
+            error!("vsock: failed to queue the transport reset event: {e:?}");
+        }
+        self.buffers_after_reset = Some(ev.len(mem) + 1);
+        interrupt.signal_used_queue();
+        true
     }
 
     /// Walk the driver-provided RX queue buffers and attempt to fill them up with any data that we
@@ -311,6 +359,8 @@ impl VirtioDevice for Vsock {
         }
         while self.activate_evt.read().is_ok() {}
         self.acked_features = 0;
+        self.buffers_after_reset = None;
+        self.gate.store(true, Ordering::Release);
         self.device_state = DeviceState::Inactive;
         true
     }
@@ -335,7 +385,8 @@ impl VirtioDevice for Vsock {
 
     /// Opens the queues again after a snapshot. On a device restored from one,
     /// whose peers' ends didn't survive, the guest is told the transport was
-    /// reset, which resets its connections.
+    /// reset, which resets its connections. It would do so to a new one too, and
+    /// tell nobody, so the queues stay closed until it has.
     fn resume(
         &mut self,
         mem: GuestMemoryMmap,
@@ -343,28 +394,14 @@ impl VirtioDevice for Vsock {
         queues: Vec<DeviceQueue>,
     ) -> ActivateResult {
         if self.device_state.is_activated() {
-            self.gate.store(true, Ordering::Release);
-            for index in [RXQ_INDEX, TXQ_INDEX] {
-                let _ = self.queue_events[index].write(1);
-            }
+            self.open_queues();
             return Ok(());
         }
+        self.gate.store(false, Ordering::Release);
         self.activate(mem.clone(), interrupt.clone(), queues)?;
-        let Some(ev) = self.queue_ev.as_mut() else {
-            return Err(ActivateError::BadActivate);
-        };
-        match ev.pop(&mem) {
-            Some(head) if head.is_write_only() => {
-                let reset = uapi::VIRTIO_VSOCK_EVENT_TRANSPORT_RESET.to_le_bytes();
-                if let Err(e) = mem.write_slice(&reset, head.addr) {
-                    error!("vsock: failed to write the transport reset event: {e:?}");
-                }
-                if let Err(e) = ev.add_used(&mem, head.index, reset.len() as u32) {
-                    error!("vsock: failed to queue the transport reset event: {e:?}");
-                }
-                interrupt.signal_used_queue();
-            }
-            _ => warn!("vsock: the guest has no event buffer for the transport reset"),
+        if !self.send_transport_reset(&mem, &interrupt) {
+            warn!("vsock: the guest has no event buffer for the transport reset");
+            self.open_queues();
         }
         Ok(())
     }
@@ -373,11 +410,13 @@ impl VirtioDevice for Vsock {
 #[cfg(all(test, unix))]
 mod tests {
     use std::io::Read;
+    use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
     use std::path::Path;
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use utils::epoll::{EpollEvent, EventSet};
     use utils::eventfd::EFD_NONBLOCK;
     use vm_memory::{Bytes, GuestAddress};
 
@@ -410,8 +449,8 @@ mod tests {
         }
     }
 
-    /// Activates the device as a driver whose receive buffers are empty.
-    fn activate(vsock: &mut Vsock, mem: &GuestMemoryMmap, rx: &TestQueue) {
+    /// Queues of a driver whose receive buffers are empty.
+    fn queues(mem: &GuestMemoryMmap, rx: &TestQueue, ev: VirtQueue) -> Vec<DeviceQueue> {
         for i in 0..rx.size() {
             let addr = PACKETS.0 + u64::from(i) * u64::from(PACKET_SIZE);
             mem.write_slice(&[0; PACKET_SIZE as usize], GuestAddress(addr))
@@ -420,28 +459,30 @@ mod tests {
             rx.avail.ring[usize::from(i)].set(i);
         }
         rx.avail.idx.set(rx.size());
-        let queues = [rx.create_queue(), VirtQueue::new(8), VirtQueue::new(8)]
-            .map(|queue| DeviceQueue::new(queue, Arc::new(EventFd::new(EFD_NONBLOCK).unwrap())));
-        let interrupt = InterruptTransport::from_handler(Arc::new(NoopInterrupt));
-        vsock
-            .activate(mem.clone(), interrupt, queues.into())
-            .unwrap();
+        [rx.create_queue(), VirtQueue::new(8), ev]
+            .map(|queue| DeviceQueue::new(queue, Arc::new(EventFd::new(EFD_NONBLOCK).unwrap())))
+            .into()
+    }
+
+    fn interrupt() -> InterruptTransport {
+        InterruptTransport::from_handler(Arc::new(NoopInterrupt))
+    }
+
+    /// Whether the guest was sent a request to connect.
+    fn has_request(mem: &GuestMemoryMmap, rx: &TestQueue) -> bool {
+        // On macOS the guest is sent the time as well.
+        (0..rx.used.idx.get()).any(|i| {
+            const OP_OFFSET: u64 = 30;
+            let addr = PACKETS.0 + u64::from(i) * u64::from(PACKET_SIZE) + OP_OFFSET;
+            mem.read_obj::<u16>(GuestAddress(addr)).unwrap() == uapi::VSOCK_OP_REQUEST
+        })
     }
 
     /// Connects from the host, and returns once the guest has the request.
     fn connect(path: &Path, mem: &GuestMemoryMmap, rx: &TestQueue) -> UnixStream {
         let host = wait_for("the socket", || UnixStream::connect(path).ok());
         host.set_read_timeout(Some(TIMEOUT)).unwrap();
-        // On macOS the guest is sent the time as well.
-        wait_for("the request", || {
-            (0..rx.used.idx.get())
-                .any(|i| {
-                    const OP_OFFSET: u64 = 30;
-                    let addr = PACKETS.0 + u64::from(i) * u64::from(PACKET_SIZE) + OP_OFFSET;
-                    mem.read_obj::<u16>(GuestAddress(addr)).unwrap() == uapi::VSOCK_OP_REQUEST
-                })
-                .then_some(())
-        });
+        wait_for("the request", || has_request(mem, rx).then_some(()));
         host
     }
 
@@ -454,7 +495,13 @@ mod tests {
 
         for start in [0, 0x1000] {
             let rx = TestQueue::new(GuestAddress(start), &mem, 8);
-            activate(&mut vsock, &mem, &rx);
+            vsock
+                .activate(
+                    mem.clone(),
+                    interrupt(),
+                    queues(&mem, &rx, VirtQueue::new(8)),
+                )
+                .unwrap();
             let mut host = connect(&path, &mem, &rx);
 
             assert!(vsock.reset());
@@ -462,5 +509,54 @@ mod tests {
             assert_eq!(host.read(&mut [0]).unwrap(), 0);
             assert!(UnixStream::connect(&path).is_err());
         }
+    }
+
+    #[test]
+    fn a_restored_guest_gets_connections_once_it_handled_the_transport_reset() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x8000)]).unwrap();
+        let path = std::env::temp_dir().join(format!("krun-restored-{}", std::process::id()));
+        let ports = HashMap::from([(GUEST_PORT, (path.clone(), true))]);
+        let mut vsock = Vsock::new(3, None, Some(ports), TsiFlags::empty(), None, None).unwrap();
+        let rx = TestQueue::new(GuestAddress(0), &mem, 8);
+        let ev = TestQueue::new(GuestAddress(0x1000), &mem, 8);
+        for i in 0..2 {
+            ev.dtable[usize::from(i)].set(0x7000 + u64::from(i) * 4, 4, VIRTQ_DESC_F_WRITE, 0);
+            ev.avail.ring[usize::from(i)].set(i);
+        }
+        ev.avail.idx.set(2);
+        vsock
+            .resume(
+                mem.clone(),
+                interrupt(),
+                queues(&mem, &rx, ev.create_queue()),
+            )
+            .unwrap();
+        assert_eq!(ev.used.idx.get(), 1);
+
+        let _host = wait_for("the socket", || UnixStream::connect(&path).ok());
+        wait_for("the connection", || {
+            vsock.muxer.has_pending_rx().then_some(())
+        });
+        let kicked = |vsock: &mut Vsock, index: usize| {
+            let event = vsock.queue_events[index].clone();
+            event.write(1).unwrap();
+            EpollEvent::new(EventSet::IN, event.as_raw_fd() as u64)
+        };
+        // Other kicks change nothing.
+        for index in [EVQ_INDEX, RXQ_INDEX] {
+            let event = kicked(&mut vsock, index);
+            match index {
+                EVQ_INDEX => vsock.handle_evq_event(&event),
+                _ => vsock.handle_rxq_event(&event),
+            };
+        }
+        assert!(!has_request(&mem, &rx));
+
+        ev.avail.idx.set(3);
+        let event = kicked(&mut vsock, EVQ_INDEX);
+        vsock.handle_evq_event(&event);
+        let event = kicked(&mut vsock, RXQ_INDEX);
+        vsock.handle_rxq_event(&event);
+        assert!(has_request(&mem, &rx));
     }
 }
