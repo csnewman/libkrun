@@ -8,10 +8,11 @@
 use std::env::consts;
 use std::fs::{self, File};
 use std::io;
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::{fmt, slice};
+use std::{fmt, iter, slice};
 
 use devices::SavedState;
 use serde::{Deserialize, Serialize};
@@ -320,6 +321,10 @@ pub fn write(
 
 const PAGE: usize = 4096;
 
+/// Not in the libc crate.
+#[cfg(target_os = "macos")]
+const MINCORE_PAGED_OUT: i32 = 0x20;
+
 /// Writes guest RAM to `file`, regions in address order, leaving holes where
 /// pages are zero: a guest's untouched and freed memory costs no disk, and a
 /// restore doesn't touch it.
@@ -333,19 +338,28 @@ pub fn write_memory(mem: &GuestMemoryMmap, file: &File) -> Result<(), SnapErr> {
         // SAFETY: the vCPUs and device workers are stopped, so the region is
         // quiescent, and the mapping outlives this read.
         let bytes = unsafe { slice::from_raw_parts(host, len) };
-        let mut start = 0;
-        while start < len {
-            if is_zero(&bytes[start..(start + PAGE).min(len)]) {
-                start += PAGE;
-                continue;
+        // macOS gives the VM memory for every page that is read, so the ones
+        // that it has none for aren't looked at.
+        let parts = if cfg!(target_os = "macos") {
+            present(bytes)?
+        } else {
+            iter::once(0..len).collect()
+        };
+        for part in parts {
+            let mut start = part.start;
+            while start < part.end {
+                if is_zero(&bytes[start..(start + PAGE).min(part.end)]) {
+                    start += PAGE;
+                    continue;
+                }
+                let mut end = start + PAGE;
+                while end < part.end && !is_zero(&bytes[end..(end + PAGE).min(part.end)]) {
+                    end += PAGE;
+                }
+                let end = end.min(part.end);
+                file.write_all_at(&bytes[start..end], offset + start as u64)?;
+                start = end;
             }
-            let mut end = start + PAGE;
-            while end < len && !is_zero(&bytes[end..(end + PAGE).min(len)]) {
-                end += PAGE;
-            }
-            let end = end.min(len);
-            file.write_all_at(&bytes[start..end], offset + start as u64)?;
-            start = end;
         }
         offset += len as u64;
     }
@@ -402,30 +416,59 @@ pub fn read_memory(mem: &GuestMemoryMmap, path: &Path) -> Result<(), SnapErr> {
 /// kernel, initrd and device tree a restored VM was built with. Only the pages
 /// in memory can hold anything, so the rest isn't touched.
 fn clear(range: &mut [u8]) -> Result<(), SnapErr> {
-    if range.is_empty() {
-        return Ok(());
-    }
-    let mut resident = vec![0u8; range.len().div_ceil(PAGE)];
-    // SAFETY: `range` is a page-aligned part of guest memory's mapping, and
-    // `resident` has a byte for each of its pages.
-    let r = unsafe {
-        libc::mincore(
-            range.as_mut_ptr() as *mut libc::c_void,
-            range.len(),
-            resident.as_mut_ptr() as *mut _,
-        )
-    };
-    if r != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    let len = range.len();
-    for (page, _) in resident.iter().enumerate().filter(|(_, r)| **r & 1 != 0) {
-        let bytes = &mut range[page * PAGE..((page + 1) * PAGE).min(len)];
-        if !is_zero(bytes) {
-            bytes.fill(0);
+    for part in present(range)? {
+        for page in range[part].chunks_mut(PAGE) {
+            if !is_zero(page) {
+                page.fill(0);
+            }
         }
     }
     Ok(())
+}
+
+/// The parts of guest memory that the host has pages for. The rest is zero. On
+/// Linux, pages that are swapped out are missing.
+fn present(memory: &[u8]) -> io::Result<Vec<Range<usize>>> {
+    #[cfg(target_os = "macos")]
+    const PRESENT: u8 = (libc::MINCORE_INCORE | MINCORE_PAGED_OUT) as u8;
+    #[cfg(not(target_os = "macos"))]
+    const PRESENT: u8 = 1;
+
+    if memory.is_empty() {
+        return Ok(Vec::new());
+    }
+    // SAFETY: sysconf() has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let before = memory.as_ptr() as usize % page;
+    let len = before + memory.len();
+    let mut states = vec![0u8; len.div_ceil(page)];
+    // SAFETY: the range begins with the page that `memory` begins in, which is
+    // mapped, and `states` has a byte for each of its pages.
+    let r = unsafe {
+        libc::mincore(
+            memory.as_ptr().sub(before) as *mut libc::c_void,
+            len,
+            states.as_mut_ptr() as *mut _,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut parts: Vec<Range<usize>> = Vec::new();
+    for (i, _) in states
+        .iter()
+        .enumerate()
+        .filter(|(_, state)| **state & PRESENT != 0)
+    {
+        let start = (i * page).saturating_sub(before);
+        let end = ((i + 1) * page - before).min(memory.len());
+        match parts.last_mut() {
+            Some(last) if last.end == start => last.end = end,
+            _ => parts.push(start..end),
+        }
+    }
+    Ok(parts)
 }
 
 /// `lseek` to the next data or hole at or after `pos`; `None` when there is
@@ -548,5 +591,60 @@ mod tests {
             assert!(a == b);
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What a VM's build wrote, such as the initrd, is where the guest has zeroes by now.
+    #[test]
+    fn a_restore_leaves_nothing_of_the_build() {
+        // APFS has no holes in small files.
+        const LEN: usize = 64 << 20;
+        let path = env::temp_dir().join(format!("krun-build-{}.img", process::id()));
+        let saved = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), LEN)]).unwrap();
+        // The holes begin and end within the pages of hosts with larger ones.
+        let written = [
+            (0x5000, 0x1000),
+            (0x204_3000, 0x2_1000),
+            (0x3f1_1000, 0x1000),
+        ];
+        for (start, len) in written {
+            saved
+                .write_slice(&vec![1; len], GuestAddress(start))
+                .unwrap();
+        }
+        write_memory(&saved, &File::create(&path).unwrap()).unwrap();
+
+        let restored = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), LEN)]).unwrap();
+        restored
+            .write_slice(&vec![0xff; LEN / 2], GuestAddress(LEN as u64 / 4))
+            .unwrap();
+        read_memory(&restored, &path).unwrap();
+        fs::remove_file(&path).unwrap();
+
+        let contents = |mem: &GuestMemoryMmap| {
+            let mut contents = vec![0; LEN];
+            mem.read_slice(&mut contents, GuestAddress(0)).unwrap();
+            contents
+        };
+        assert!(contents(&restored) == contents(&saved));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn writing_does_not_touch_memory_that_was_not_used() {
+        const LEN: usize = 16 << 20;
+        let path = env::temp_dir().join(format!("krun-untouched-{}.img", process::id()));
+        let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), LEN)]).unwrap();
+        mem.write_slice(&[1; 0x1000], GuestAddress(0x80_0000))
+            .unwrap();
+        // SAFETY: nothing else uses the memory.
+        let bytes =
+            unsafe { slice::from_raw_parts(mem.get_host_address(GuestAddress(0)).unwrap(), LEN) };
+        let before = present(bytes).unwrap();
+        assert_eq!(before.len(), 1);
+        assert!(before[0].contains(&0x80_0000));
+
+        write_memory(&mem, &File::create(&path).unwrap()).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(present(bytes).unwrap(), before);
     }
 }
