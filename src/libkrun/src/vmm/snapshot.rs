@@ -329,6 +329,9 @@ const MINCORE_PAGED_OUT: i32 = 0x20;
 /// pages are zero: a guest's untouched and freed memory costs no disk, and a
 /// restore doesn't touch it.
 pub fn write_memory(mem: &GuestMemoryMmap, file: &File) -> Result<(), SnapErr> {
+    // Before the writes, as XFS fills holes with blocks that it reserves for a
+    // file that grows.
+    file.set_len(mem.iter().map(|region| region.len()).sum())?;
     let mut offset = 0u64;
     for region in mem.iter() {
         let len = region.len() as usize;
@@ -363,7 +366,6 @@ pub fn write_memory(mem: &GuestMemoryMmap, file: &File) -> Result<(), SnapErr> {
         }
         offset += len as u64;
     }
-    file.set_len(offset)?;
     Ok(())
 }
 
