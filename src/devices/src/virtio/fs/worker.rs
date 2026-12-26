@@ -3,6 +3,7 @@ use crossbeam_channel::Sender;
 #[cfg(target_os = "macos")]
 use utils::worker_message::WorkerMessage;
 
+use std::io;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use super::null_fs::NullFs;
 use super::passthrough::PassthroughFs;
 use super::read_only::PassthroughFsRo;
 use super::server::Server;
-use crate::virtio::{DeviceShm, InterruptTransport, VirtioShmRegion};
+use crate::virtio::{DeviceQueue, DeviceShm, InterruptTransport, VirtioShmRegion};
 
 pub(super) enum FsServer {
     ReadWrite(Server<AugmentFs<PassthroughFs>>),
@@ -30,6 +31,22 @@ pub(super) enum FsServer {
 }
 
 impl FsServer {
+    pub(super) fn save_state(&self) -> Vec<u8> {
+        match self {
+            FsServer::ReadWrite(s) => s.save_state(),
+            FsServer::ReadOnly(s) => s.save_state(),
+            FsServer::Null(s) => s.save_state(),
+        }
+    }
+
+    pub(super) fn restore_state(&self, state: &[u8]) -> io::Result<()> {
+        match self {
+            FsServer::ReadWrite(s) => s.restore_state(state),
+            FsServer::ReadOnly(s) => s.restore_state(state),
+            FsServer::Null(s) => s.restore_state(state),
+        }
+    }
+
     pub(super) fn handle_message(
         &self,
         r: Reader,
@@ -107,14 +124,15 @@ impl FsWorker {
         }
     }
 
-    pub fn run(self) -> thread::JoinHandle<()> {
+    /// The thread returns the queues once `stop_fd` stops it.
+    pub fn run(self) -> thread::JoinHandle<Vec<DeviceQueue>> {
         thread::Builder::new()
             .name("fs worker".into())
             .spawn(|| self.work())
             .unwrap()
     }
 
-    fn work(mut self) {
+    fn work(mut self) -> Vec<DeviceQueue> {
         let stop_ev_fd = self.stop_fd.as_raw_fd();
         let stop_token = self.queues.len() as u64;
 
@@ -149,7 +167,12 @@ impl FsWorker {
                             EventSet::IN if source == stop_token => {
                                 debug!("stopping worker thread");
                                 let _ = self.stop_fd.read();
-                                return;
+                                return self
+                                    .queues
+                                    .into_iter()
+                                    .zip(self.queue_evts)
+                                    .map(|(queue, event)| DeviceQueue::new(queue, event))
+                                    .collect();
                             }
                             _ => {
                                 log::warn!(

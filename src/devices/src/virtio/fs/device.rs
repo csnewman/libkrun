@@ -1,8 +1,8 @@
 #[cfg(target_os = "macos")]
 use crossbeam_channel::Sender;
 use std::cmp;
-use std::io::Write;
-use std::mem::offset_of;
+use std::io::{self, Write};
+use std::mem::{offset_of, replace};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,7 +31,7 @@ use super::virtual_entry::VirtualDirEntry;
 use super::worker::{FsServer, FsWorker};
 use super::{CachePolicy, PermissionSemantics, defs, defs::uapi};
 use crate::BusWriteAction;
-use crate::virtio::InterruptTransport;
+use crate::virtio::{InterruptTransport, PauseError};
 
 // The passthrough backends' default attribute timeout.
 const DEFAULT_ATTR_TIMEOUT: Duration = Duration::from_secs(5);
@@ -105,6 +105,7 @@ struct FsSyncQueue {
     // Dispatch must not wait for an executing queue while holding the transport lock.
     ready: bool,
     queue: Mutex<Queue>,
+    event: Arc<EventFd>,
     runtime: Arc<FsSyncRuntime>,
 }
 
@@ -139,12 +140,16 @@ pub struct Fs {
     passthrough_cfg: Option<passthrough::Config>,
     read_only: bool,
     virtual_entries: Vec<VirtualDirEntry<'static>>,
-    worker_thread: Option<JoinHandle<()>>,
+    worker_thread: Option<JoinHandle<Vec<DeviceQueue>>>,
+    // Of the guest's current session. It outlives the worker while the device is paused.
+    server: Option<Arc<FsServer>>,
     worker_stopfd: EventFd,
     exit_code: Option<Arc<AtomicI32>>,
     #[cfg(target_os = "macos")]
     map_sender: Option<Sender<WorkerMessage>>,
     sync_queues: Vec<Arc<FsSyncQueue>>,
+    // The synchronous queues, if the guest didn't enable them.
+    unused_queues: Vec<DeviceQueue>,
     sync_runtime: Option<Arc<FsSyncRuntime>>,
 }
 
@@ -183,11 +188,13 @@ impl Fs {
             read_only,
             virtual_entries,
             worker_thread: None,
+            server: None,
             worker_stopfd: EventFd::new(EFD_NONBLOCK).map_err(FsError::EventFd)?,
             exit_code: None,
             #[cfg(target_os = "macos")]
             map_sender: None,
             sync_queues: Vec::new(),
+            unused_queues: Vec::new(),
             sync_runtime: None,
         };
         if !fs.set_permission_semantics(semantics) && fs.passthrough_cfg.is_some() {
@@ -333,6 +340,134 @@ impl Fs {
         self.acked_features & SYNC_FEATURE != 0
     }
 
+    fn build_server(&self) -> io::Result<Arc<FsServer>> {
+        let inode_alloc = Arc::new(InodeAllocator::new());
+        let virtual_entries = self.virtual_entries.clone();
+        let server = match &self.passthrough_cfg {
+            Some(cfg) if self.read_only => {
+                let inner = PassthroughFsRo::new(cfg.clone(), inode_alloc.clone())?;
+                FsServer::ReadOnly(Server::new(AugmentFs::new(
+                    inner,
+                    &inode_alloc,
+                    virtual_entries,
+                    self.exit_code.clone(),
+                )))
+            }
+            Some(cfg) => {
+                let inner = PassthroughFs::new(cfg.clone(), inode_alloc.clone())?;
+                FsServer::ReadWrite(Server::new(AugmentFs::new(
+                    inner,
+                    &inode_alloc,
+                    virtual_entries,
+                    self.exit_code.clone(),
+                )))
+            }
+            None => FsServer::Null(Server::new(AugmentFs::new(
+                NullFs,
+                &inode_alloc,
+                virtual_entries,
+                self.exit_code.clone(),
+            ))),
+        };
+        Ok(Arc::new(server))
+    }
+
+    /// Serves the requests in the queues.
+    fn start(
+        &mut self,
+        mem: GuestMemoryMmap,
+        interrupt: InterruptTransport,
+        mut queues: Vec<DeviceQueue>,
+        server: Arc<FsServer>,
+    ) {
+        if self.worker_thread.is_some() {
+            panic!("virtio_fs: worker thread already exists");
+        }
+
+        let sync_queues = queues.split_off(self.first_sync_queue());
+
+        // Extract queues and eventfds from DeviceQueues.
+        let mut worker_queues = Vec::with_capacity(queues.len());
+        let mut queue_evts = Vec::with_capacity(queues.len());
+        for dq in queues {
+            worker_queues.push(dq.queue);
+            queue_evts.push(dq.event);
+        }
+
+        if self.sync_enabled() {
+            let runtime = Arc::new(FsSyncRuntime {
+                active: AtomicBool::new(true),
+                mem: mem.clone(),
+                server: server.clone(),
+                allow_idmap: self.allow_idmap,
+                shm_region: self.shm_region.clone(),
+                #[cfg(target_os = "macos")]
+                map_sender: self.map_sender.clone(),
+            });
+            self.sync_queues = sync_queues
+                .into_iter()
+                .map(|dq| {
+                    Arc::new(FsSyncQueue {
+                        ready: dq.queue.ready,
+                        queue: Mutex::new(dq.queue),
+                        event: dq.event,
+                        runtime: runtime.clone(),
+                    })
+                })
+                .collect();
+            self.sync_runtime = Some(runtime);
+        } else {
+            self.unused_queues = sync_queues;
+        }
+
+        let worker = FsWorker::new(
+            worker_queues,
+            queue_evts,
+            interrupt.clone(),
+            mem.clone(),
+            self.allow_idmap,
+            self.shm_region.clone(),
+            server.clone(),
+            self.worker_stopfd.try_clone().unwrap(),
+            #[cfg(target_os = "macos")]
+            self.map_sender.clone(),
+        );
+        self.worker_thread = Some(worker.run());
+        self.server = Some(server);
+        self.device_state = DeviceState::Activated(mem, interrupt);
+    }
+
+    /// Stops serving requests. Returns the queues, or `None` if the worker panicked.
+    fn stop(&mut self) -> Option<Vec<DeviceQueue>> {
+        if let Some(runtime) = self.sync_runtime.take() {
+            runtime.active.store(false, Ordering::Release);
+        }
+        // Stop admission on every queue before waiting for in-flight handlers.
+        let sync_queues: Vec<_> = self
+            .sync_queues
+            .drain(..)
+            .map(|sync| {
+                let mut queue = sync.queue.lock().unwrap();
+                let size = queue.get_max_size();
+                DeviceQueue::new(replace(&mut *queue, Queue::new(size)), sync.event.clone())
+            })
+            .collect();
+        let mut queues = Vec::new();
+        if let Some(worker) = self.worker_thread.take() {
+            let _ = self.worker_stopfd.write(1);
+            match worker.join() {
+                Ok(stopped) => queues = stopped,
+                Err(e) => {
+                    error!("error waiting for worker thread: {e:?}");
+                    return None;
+                }
+            }
+        }
+        queues.extend(sync_queues);
+        queues.append(&mut self.unused_queues);
+        Some(queues)
+    }
+
     fn config_bytes(&self) -> &[u8] {
         let config = self.config.as_slice();
         if self.avail_features & SYNC_FEATURE != 0 {
@@ -400,95 +535,48 @@ impl VirtioDevice for Fs {
         interrupt: InterruptTransport,
         queues: Vec<DeviceQueue>,
     ) -> ActivateResult {
-        if self.worker_thread.is_some() {
-            panic!("virtio_fs: worker thread already exists");
+        let server = self.build_server().map_err(|e| {
+            error!("virtio_fs: failed to create passthrough fs: {e}");
+            ActivateError::BadActivate
+        })?;
+        self.start(mem, interrupt, queues, server);
+        Ok(())
+    }
+
+    fn pause(&mut self) -> Result<Vec<DeviceQueue>, PauseError> {
+        if self.shm_region.is_some() {
+            // What the guest has mapped there wouldn't be mapped in a restored VM.
+            return Err(PauseError::Unsupported("fs with a DAX window".into()));
         }
+        self.stop()
+            .ok_or_else(|| PauseError::Failed("the fs worker panicked".into()))
+    }
 
-        let mut queues = queues;
-        let sync_queues = queues.split_off(self.first_sync_queue());
+    fn save_state(&self) -> Vec<u8> {
+        self.server
+            .as_ref()
+            .map_or_else(Vec::new, |server| server.save_state())
+    }
 
-        // Extract queues and eventfds from DeviceQueues.
-        let mut worker_queues = Vec::with_capacity(queues.len());
-        let mut queue_evts = Vec::with_capacity(queues.len());
-        for dq in queues {
-            worker_queues.push(dq.queue);
-            queue_evts.push(dq.event);
+    fn restore_state(&mut self, state: &[u8]) -> Result<(), crate::Error> {
+        if state.is_empty() {
+            return Ok(());
         }
+        let error = |e| crate::Error::Snapshot(format!("fs: {e}"));
+        let server = self.build_server().map_err(error)?;
+        server.restore_state(state).map_err(error)?;
+        self.server = Some(server);
+        Ok(())
+    }
 
-        let inode_alloc = Arc::new(InodeAllocator::new());
-        let virtual_entries = self.virtual_entries.clone();
-        let server = match &self.passthrough_cfg {
-            Some(cfg) if self.read_only => {
-                let inner =
-                    PassthroughFsRo::new(cfg.clone(), inode_alloc.clone()).map_err(|e| {
-                        error!("virtio_fs: failed to create passthrough fs: {e}");
-                        ActivateError::BadActivate
-                    })?;
-                FsServer::ReadOnly(Server::new(AugmentFs::new(
-                    inner,
-                    &inode_alloc,
-                    virtual_entries,
-                    self.exit_code.clone(),
-                )))
-            }
-            Some(cfg) => {
-                let inner = PassthroughFs::new(cfg.clone(), inode_alloc.clone()).map_err(|e| {
-                    error!("virtio_fs: failed to create passthrough fs: {e}");
-                    ActivateError::BadActivate
-                })?;
-                FsServer::ReadWrite(Server::new(AugmentFs::new(
-                    inner,
-                    &inode_alloc,
-                    virtual_entries,
-                    self.exit_code.clone(),
-                )))
-            }
-            None => FsServer::Null(Server::new(AugmentFs::new(
-                NullFs,
-                &inode_alloc,
-                virtual_entries,
-                self.exit_code.clone(),
-            ))),
-        };
-        let server = Arc::new(server);
-        if self.sync_enabled() {
-            let runtime = Arc::new(FsSyncRuntime {
-                active: AtomicBool::new(true),
-                mem: mem.clone(),
-                server: server.clone(),
-                allow_idmap: self.allow_idmap,
-                shm_region: self.shm_region.clone(),
-                #[cfg(target_os = "macos")]
-                map_sender: self.map_sender.clone(),
-            });
-            self.sync_queues = sync_queues
-                .into_iter()
-                .map(|dq| {
-                    Arc::new(FsSyncQueue {
-                        ready: dq.queue.ready,
-                        queue: Mutex::new(dq.queue),
-                        runtime: runtime.clone(),
-                    })
-                })
-                .collect();
-            self.sync_runtime = Some(runtime);
-        }
-
-        let worker = FsWorker::new(
-            worker_queues,
-            queue_evts,
-            interrupt.clone(),
-            mem.clone(),
-            self.allow_idmap,
-            self.shm_region.clone(),
-            server,
-            self.worker_stopfd.try_clone().unwrap(),
-            #[cfg(target_os = "macos")]
-            self.map_sender.clone(),
-        );
-        self.worker_thread = Some(worker.run());
-
-        self.device_state = DeviceState::Activated(mem, interrupt);
+    fn resume(
+        &mut self,
+        mem: GuestMemoryMmap,
+        interrupt: InterruptTransport,
+        queues: Vec<DeviceQueue>,
+    ) -> ActivateResult {
+        let server = self.server.clone().ok_or(ActivateError::BadActivate)?;
+        self.start(mem, interrupt, queues, server);
         Ok(())
     }
 
@@ -501,21 +589,8 @@ impl VirtioDevice for Fs {
     }
 
     fn reset(&mut self) -> bool {
-        if let Some(runtime) = &self.sync_runtime {
-            runtime.active.store(false, Ordering::Release);
-        }
-        // Stop admission on every queue before waiting for in-flight handlers.
-        for queue in &self.sync_queues {
-            drop(queue.queue.lock().unwrap());
-        }
-        if let Some(worker) = self.worker_thread.take() {
-            let _ = self.worker_stopfd.write(1);
-            if let Err(e) = worker.join() {
-                error!("error waiting for worker thread: {e:?}");
-            }
-        }
-        self.sync_queues.clear();
-        self.sync_runtime = None;
+        self.stop();
+        self.server = None;
         self.acked_features = 0;
         self.device_state = DeviceState::Inactive;
         true

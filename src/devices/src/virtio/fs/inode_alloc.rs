@@ -25,4 +25,14 @@ impl InodeAllocator {
     pub fn next(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
+
+    /// The number that [`InodeAllocator::next`] returns next.
+    pub fn peek(&self) -> u64 {
+        self.next.load(Ordering::Relaxed)
+    }
+
+    /// Goes on from what [`InodeAllocator::peek`] returned when a snapshot was taken.
+    pub fn restore(&self, next: u64) {
+        self.next.store(next, Ordering::Relaxed);
+    }
 }

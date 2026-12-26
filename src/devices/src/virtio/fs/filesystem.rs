@@ -412,6 +412,18 @@ pub trait FileSystem {
     /// Represents a file or directory that is open for reading/writing.
     type Handle: From<u64> + Into<u64>;
 
+    /// What a guest that is restored from a snapshot needs to go on with this file system. Its
+    /// kernel keeps the `Inode`s and `Handle`s that it has, and doesn't call `init` again.
+    fn save_state(&self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    /// Loads what [`FileSystem::save_state`] returned, in place of [`FileSystem::init`]. An
+    /// `Inode` or `Handle` whose file is gone isn't an error. The guest learns it when it uses it.
+    fn restore_state(&self, _state: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Initialize the file system.
     ///
     /// This method is called when a connection to the FUSE kernel module is first established. The

@@ -5,10 +5,12 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::btree_map;
-use std::ffi::{CStr, CString};
-use std::fs::File;
+use std::ffi::{CStr, CString, OsStr};
+use std::fs::{self, File};
 use std::io;
 use std::mem::{MaybeUninit, offset_of, size_of};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -17,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
+use bincode::{Decode, Encode};
 use crossbeam_channel::{Sender, unbounded};
 use nix::errno::Errno;
 use utils::worker_message::WorkerMessage;
@@ -34,6 +37,7 @@ use super::super::filesystem::{
 use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
+use super::super::state;
 pub use super::super::{CachePolicy, PermissionSemantics};
 
 const XATTR_KEY: &[u8] = b"user.containers.override_stat\0";
@@ -294,6 +298,48 @@ struct HandleData {
     inode: Inode,
     file: Arc<RwLock<File>>,
     dirstream: Mutex<DirStream>,
+}
+
+/// What a restored guest needs to go on. A file is found by its inode number, wherever it is by
+/// then.
+#[derive(Encode, Decode)]
+struct PassthroughState {
+    writeback: bool,
+    announce_submounts: bool,
+    next_inode: Inode,
+    next_handle: Handle,
+    /// Where the volumes are mounted, as their device numbers can change when the host restarts.
+    volumes: BTreeMap<i32, Vec<u8>>,
+    inodes: Vec<SavedInode>,
+    handles: Vec<SavedHandle>,
+}
+
+#[derive(Encode, Decode)]
+struct SavedInode {
+    inode: Inode,
+    ino: u64,
+    dev: i32,
+    refcount: u64,
+}
+
+#[derive(Encode, Decode)]
+struct SavedHandle {
+    handle: Handle,
+    inode: Inode,
+    flags: i32,
+    directory: bool,
+}
+
+/// Where the volume of a file is mounted.
+fn mount_point(file: &CStr) -> io::Result<Vec<u8>> {
+    let mut out = MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `file` is NUL-terminated, and statfs() only writes to `out`.
+    if unsafe { libc::statfs(file.as_ptr(), out.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: statfs() initialized `out`, whose name is NUL-terminated.
+    let name = unsafe { CStr::from_ptr(out.assume_init_ref().f_mntonname.as_ptr()) };
+    Ok(name.to_bytes().to_vec())
 }
 
 fn ebadf() -> io::Error {
@@ -1590,6 +1636,114 @@ impl FileSystem for PassthroughFs {
     fn destroy(&self) {
         self.handles.write().unwrap().clear();
         self.inodes.write().unwrap().clear();
+    }
+
+    fn save_state(&self) -> Vec<u8> {
+        let mut volumes = BTreeMap::new();
+        let mut inodes = Vec::new();
+        for data in self.inodes.read().unwrap().values() {
+            if let btree_map::Entry::Vacant(volume) = volumes.entry(data.dev)
+                && let Ok(path) = CString::new(format!("/.vol/{}/{}", data.dev, data.ino))
+                && let Ok(mount_point) = mount_point(&path)
+            {
+                volume.insert(mount_point);
+            }
+            inodes.push(SavedInode {
+                inode: data.inode,
+                ino: data.ino,
+                dev: data.dev,
+                refcount: data.refcount.load(Ordering::Acquire),
+            });
+        }
+
+        let mut handles = Vec::new();
+        for (&handle, data) in self.handles.read().unwrap().iter() {
+            let file = data.file.read().unwrap();
+            // SAFETY: F_GETFL doesn't access memory.
+            let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+            handles.push(SavedHandle {
+                handle,
+                inode: data.inode,
+                flags: flags & (libc::O_ACCMODE | libc::O_APPEND | libc::O_NONBLOCK),
+                directory: file.metadata().is_ok_and(|metadata| metadata.is_dir()),
+            });
+        }
+
+        state::encode(PassthroughState {
+            writeback: self.writeback.load(Ordering::Relaxed),
+            announce_submounts: self.announce_submounts.load(Ordering::Relaxed),
+            next_inode: self.inode_alloc.peek(),
+            next_handle: self.next_handle.load(Ordering::Relaxed),
+            volumes,
+            inodes,
+            handles,
+        })
+    }
+
+    fn restore_state(&self, state: &[u8]) -> io::Result<()> {
+        let state: PassthroughState = state::decode(state)?;
+        // SAFETY: this always succeeds. As in init().
+        unsafe { libc::umask(0o000) };
+        self.writeback.store(state.writeback, Ordering::Relaxed);
+        self.announce_submounts
+            .store(state.announce_submounts, Ordering::Relaxed);
+        self.inode_alloc.restore(state.next_inode);
+        self.next_handle.store(state.next_handle, Ordering::Relaxed);
+
+        let devs: BTreeMap<i32, i32> = state
+            .volumes
+            .iter()
+            .filter_map(|(&dev, mount_point)| {
+                let metadata = fs::metadata(OsStr::from_bytes(mount_point)).ok()?;
+                Some((dev, metadata.dev() as i32))
+            })
+            .collect();
+        let root = fs::metadata(&self.cfg.root_dir)?;
+        for saved in state.inodes {
+            let (dev, ino) = if saved.inode == fuse::ROOT_ID {
+                (root.dev() as i32, root.ino())
+            } else if let Some(&dev) = devs.get(&saved.dev) {
+                (dev, saved.ino)
+            } else {
+                warn!("virtio-fs: the volume of inode {} is gone", saved.inode);
+                continue;
+            };
+            self.inodes.write().unwrap().insert(
+                saved.inode,
+                InodeAltKey { ino, dev },
+                Arc::new(InodeData {
+                    inode: saved.inode,
+                    ino,
+                    dev,
+                    refcount: AtomicU64::new(saved.refcount),
+                    unlinked_fd: AtomicI64::new(-1),
+                    read_only_file: Mutex::new(Weak::new()),
+                }),
+            );
+        }
+
+        for saved in state.handles {
+            let file = match self.open_file(saved.inode, saved.flags, saved.directory) {
+                Ok(file) => file,
+                Err(e) => {
+                    warn!(
+                        "virtio-fs: couldn't open the file of handle {} again: {e}",
+                        saved.handle
+                    );
+                    continue;
+                }
+            };
+            let data = HandleData {
+                inode: saved.inode,
+                file,
+                dirstream: Mutex::new(DirStream::new()),
+            };
+            self.handles
+                .write()
+                .unwrap()
+                .insert(saved.handle, Arc::new(data));
+        }
+        Ok(())
     }
 
     fn statfs(&self, _ctx: Context, inode: Inode) -> io::Result<bindings::statvfs64> {

@@ -25,6 +25,13 @@ struct TestDevice<'a> {
 
 impl<'a> TestDevice<'a> {
     fn new(mem: &'a GuestMemoryMmap, cpus: u32, sync: bool, event_idx: bool) -> Self {
+        let mut device = Self::unconfigured(mem, cpus);
+        device.configure(sync, event_idx);
+        device
+    }
+
+    /// A device that the guest doesn't use yet.
+    fn unconfigured(mem: &'a GuestMemoryMmap, cpus: u32) -> Self {
         let mut fs = new_fs(cpus);
         fs.add_virtual_entry(VirtualDirEntry {
             name: CString::new("one-shot").unwrap(),
@@ -40,15 +47,13 @@ impl<'a> TestDevice<'a> {
         ));
         let mut bus = Bus::new();
         bus.insert(transport.clone(), 0, 0x1000).unwrap();
-        let mut device = Self {
+        Self {
             mem,
             fs,
             transport,
             bus,
             queues: Vec::new(),
-        };
-        device.configure(sync, event_idx);
-        device
+        }
     }
 
     fn write_register(&mut self, offset: u64, value: u32) {
@@ -495,4 +500,81 @@ fn reset_before_activation_clears_sync_negotiation() {
     assert!(fs.lock().unwrap().sync_enabled());
     transport.write(0, 0x70, &0u32.to_le_bytes());
     assert!(!fs.lock().unwrap().sync_enabled());
+}
+
+#[cfg(unix)]
+mod snapshot {
+    use super::*;
+    use crate::snapshot::Snapshottable;
+
+    fn lookup(device: &mut TestDevice, index: usize, name: &[u8]) -> i32 {
+        let (expected, unique) = device.publish(index, Opcode::Lookup, name, 0);
+        device.notify(index);
+        device.wait_for_worker(index, expected);
+        device.response(index, expected, unique).error
+    }
+
+    #[test]
+    fn a_paused_device_goes_on() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        for sync in [false, true] {
+            let mut device = TestDevice::new(&mem, 2, sync, true);
+            assert_eq!(lookup(&mut device, 1, b"one-shot\0"), 0);
+
+            device.transport.lock().unwrap().pause().unwrap();
+            assert!(device.fs.lock().unwrap().worker_thread.is_none());
+            let (expected, unique) = device.publish(1, Opcode::Lookup, b"one-shot\0", 0);
+            device.notify(1);
+            thread::sleep(Duration::from_millis(20));
+            assert_eq!(device.used_index(1), expected - 1);
+
+            device.transport.lock().unwrap().resume().unwrap();
+            device.wait_for_worker(1, expected);
+            let error = device.response(1, expected, unique).error;
+            assert_eq!(error, -libc::ENOENT, "the entry is there once only");
+            if sync {
+                let (expected, unique) = device.publish(2, Opcode::Lookup, b"missing\0", 0);
+                device.notify(2);
+                assert_eq!(device.response(2, expected, unique).error, -libc::ENOENT);
+            }
+        }
+    }
+
+    #[test]
+    fn a_restored_device_goes_on() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let mut device = TestDevice::new(&mem, 2, false, true);
+        assert_eq!(lookup(&mut device, 1, b"one-shot\0"), 0);
+        let state = {
+            let mut transport = device.transport.lock().unwrap();
+            transport.pause().unwrap();
+            transport.save().unwrap()
+        };
+
+        let mut restored = TestDevice::unconfigured(&mem, 2);
+        restored.queues = device.queues.drain(..).collect();
+        {
+            let mut transport = restored.transport.lock().unwrap();
+            transport.restore(&state).unwrap();
+            transport.resume().unwrap();
+        }
+        assert_eq!(lookup(&mut restored, 1, b"one-shot\0"), -libc::ENOENT);
+        restored.write_register(0x70, 0);
+        restored.configure(false, true);
+        assert_eq!(lookup(&mut restored, 1, b"one-shot\0"), 0);
+    }
+
+    #[test]
+    fn a_device_with_a_dax_window_is_not_paused() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let mut device = TestDevice::new(&mem, 0, false, true);
+        device.fs.lock().unwrap().set_shm_region(VirtioShmRegion {
+            host_addr: 0,
+            guest_addr: 0,
+            size: 0,
+        });
+        assert!(device.transport.lock().unwrap().pause().is_err());
+        device.fs.lock().unwrap().shm_region = None;
+        assert_eq!(lookup(&mut device, 1, b"missing\0"), -libc::ENOENT);
+    }
 }

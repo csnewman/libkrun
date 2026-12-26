@@ -6,15 +6,17 @@ use std::collections::BTreeMap;
 use std::collections::btree_map;
 use std::convert::TryInto;
 use std::ffi::{CStr, CString};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::mem::{self, MaybeUninit, size_of};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use bincode::{Decode, Encode};
 use caps::{CapSet, Capability, has_cap};
 use nix::request_code_read;
 
@@ -27,6 +29,7 @@ use super::super::filesystem::{
 use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
+use super::super::state;
 pub use super::super::{CachePolicy, PermissionSemantics};
 
 const EMPTY_CSTR: &[u8] = b"\0";
@@ -57,6 +60,36 @@ struct HandleData {
     file: RwLock<File>,
     append_only: bool,
     exported: AtomicBool,
+}
+
+/// What a restored guest needs to go on.
+#[derive(Encode, Decode)]
+struct PassthroughState {
+    writeback: bool,
+    announce_submounts: bool,
+    next_inode: Inode,
+    next_handle: Handle,
+    inodes: Vec<SavedInode>,
+    handles: Vec<SavedHandle>,
+}
+
+/// A file is found by its path, and is only taken for the same one if its inode number is too.
+/// Device numbers can change when the host restarts.
+#[derive(Encode, Decode)]
+struct SavedInode {
+    inode: Inode,
+    /// Relative to the root directory. None if the file isn't there any more.
+    path: Option<Vec<u8>>,
+    ino: u64,
+    type_: libc::mode_t,
+    refcount: u64,
+}
+
+#[derive(Encode, Decode)]
+struct SavedHandle {
+    handle: Handle,
+    inode: Inode,
+    flags: i32,
 }
 
 #[repr(C, packed)]
@@ -244,6 +277,31 @@ fn statx(f: &File) -> io::Result<(libc::stat64, u64)> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// Opens a file for its place in the tree only. Fails if the path leaves `root` or has a symlink
+/// in place of a directory. The last part of it may be a symlink, which isn't followed.
+fn open_beneath(root: &File, path: &[u8]) -> io::Result<File> {
+    let path = CString::new(if path.is_empty() { b"." } else { path })?;
+    // SAFETY: zeroes are valid for this struct of integers.
+    let mut how: libc::open_how = unsafe { mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS;
+    // SAFETY: `path` is NUL-terminated, `how` has the size that is passed, and we take ownership
+    // only on success.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            root.as_raw_fd(),
+            path.as_ptr(),
+            &how,
+            size_of::<libc::open_how>(),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd as RawFd) })
 }
 
 fn open_file(
@@ -489,6 +547,33 @@ impl PassthroughFs {
             cap_fowner,
             cfg,
         })
+    }
+
+    fn open_root(&self) -> io::Result<File> {
+        let root = CString::new(self.cfg.root_dir.as_os_str().as_encoded_bytes())?;
+
+        // Safe because this doesn't modify any memory and we check the return value.
+        // We use `O_PATH` because we just want this for traversing the directory tree
+        // and not for actually reading the contents.
+        let fd = unsafe {
+            libc::openat(
+                libc::AT_FDCWD,
+                root.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        // Safe because we just opened this fd above.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    /// Where an open file is now.
+    fn path_of(&self, file: &File) -> io::Result<PathBuf> {
+        let link = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        fs::read_link(link)
     }
 
     fn insert_inode(&self, alt_key: InodeAltKey, data: InodeData) {
@@ -892,24 +977,7 @@ impl FileSystem for PassthroughFs {
     type Handle = Handle;
 
     fn init(&self, capable: FsOptions) -> io::Result<FsOptions> {
-        let root = CString::new(self.cfg.root_dir.as_os_str().as_encoded_bytes())?;
-
-        // Safe because this doesn't modify any memory and we check the return value.
-        // We use `O_PATH` because we just want this for traversing the directory tree
-        // and not for actually reading the contents.
-        let fd = unsafe {
-            libc::openat(
-                libc::AT_FDCWD,
-                root.as_ptr(),
-                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        // Safe because we just opened this fd above.
-        let f = unsafe { File::from_raw_fd(fd) };
+        let f = self.open_root()?;
 
         let (st, mnt_id) = statx(&f)?;
 
@@ -955,6 +1023,120 @@ impl FileSystem for PassthroughFs {
         if let Some(keys) = &self.open_cache_keys {
             keys.lock().unwrap().clear();
         }
+    }
+
+    fn save_state(&self) -> Vec<u8> {
+        let inodes = self.inodes.read().unwrap();
+        let root = inodes
+            .get(&fuse::ROOT_ID)
+            .and_then(|root| self.path_of(&root.file).ok());
+        let inodes = inodes
+            .values()
+            .filter_map(|data| {
+                let st = stat(&data.file).ok()?;
+                let path = root.as_ref().and_then(|root| {
+                    let path = self.path_of(&data.file).ok()?;
+                    Some(path.strip_prefix(root).ok()?.as_os_str().as_bytes().into())
+                });
+                Some(SavedInode {
+                    inode: data.inode,
+                    path,
+                    ino: st.st_ino,
+                    type_: st.st_mode & libc::S_IFMT,
+                    refcount: data.refcount.load(Ordering::Acquire),
+                })
+            })
+            .collect();
+
+        let handles = self
+            .handles
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(&handle, data)| SavedHandle {
+                handle,
+                inode: data.inode,
+                // SAFETY: F_GETFL doesn't access memory.
+                flags: unsafe { libc::fcntl(data.file.read().unwrap().as_raw_fd(), libc::F_GETFL) },
+            })
+            .collect();
+
+        state::encode(PassthroughState {
+            writeback: self.writeback.load(Ordering::Relaxed),
+            announce_submounts: self.announce_submounts.load(Ordering::Relaxed),
+            next_inode: self.inode_alloc.peek(),
+            next_handle: self.next_handle.load(Ordering::Relaxed),
+            inodes,
+            handles,
+        })
+    }
+
+    fn restore_state(&self, state: &[u8]) -> io::Result<()> {
+        let state: PassthroughState = state::decode(state)?;
+        // SAFETY: this always succeeds. As in init().
+        unsafe { libc::umask(0o000) };
+        self.writeback.store(state.writeback, Ordering::Relaxed);
+        self.announce_submounts
+            .store(state.announce_submounts, Ordering::Relaxed);
+        self.inode_alloc.restore(state.next_inode);
+        self.next_handle.store(state.next_handle, Ordering::Relaxed);
+
+        let root = self.open_root()?;
+        for saved in state.inodes {
+            let same = |file: File| {
+                let (st, mnt_id) = statx(&file).ok()?;
+                let same = saved.inode == fuse::ROOT_ID
+                    || (st.st_ino, st.st_mode & libc::S_IFMT) == (saved.ino, saved.type_);
+                same.then_some((file, st, mnt_id))
+            };
+            let found = saved
+                .path
+                .as_deref()
+                .and_then(|path| open_beneath(&root, path).ok())
+                .and_then(same);
+            let Some((file, st, mnt_id)) = found else {
+                warn!("virtio-fs: the file of inode {} is gone", saved.inode);
+                continue;
+            };
+            self.insert_inode(
+                InodeAltKey {
+                    ino: st.st_ino,
+                    dev: st.st_dev,
+                    mnt_id,
+                },
+                InodeData {
+                    inode: saved.inode,
+                    file,
+                    dev: st.st_dev,
+                    mnt_id,
+                    refcount: AtomicU64::new(saved.refcount),
+                },
+            );
+        }
+
+        for saved in state.handles {
+            let (file, append_only) = match self.open_inode(saved.inode, saved.flags) {
+                Ok(opened) => opened,
+                Err(e) => {
+                    warn!(
+                        "virtio-fs: couldn't open the file of handle {} again: {e}",
+                        saved.handle
+                    );
+                    continue;
+                }
+            };
+            let data = HandleData {
+                inode: saved.inode,
+                file: RwLock::new(file),
+                append_only,
+                exported: Default::default(),
+            };
+            self.handles
+                .write()
+                .unwrap()
+                .insert(saved.handle, Arc::new(data));
+        }
+        Ok(())
     }
 
     fn statfs(&self, _ctx: Context, inode: Inode) -> io::Result<libc::statvfs64> {

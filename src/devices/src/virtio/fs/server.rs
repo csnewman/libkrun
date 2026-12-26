@@ -25,7 +25,7 @@ use super::filesystem::{
 };
 use super::fs_utils::einval;
 use super::fuse::*;
-use super::{FsError as Error, Result};
+use super::{FsError as Error, Result, state};
 use crate::virtio::VirtioShmRegion;
 
 #[cfg(windows)]
@@ -83,6 +83,16 @@ impl<F: FileSystem + Sync> Server<F> {
             fs,
             options: AtomicU64::new(FsOptions::empty().bits()),
         }
+    }
+
+    pub fn save_state(&self) -> Vec<u8> {
+        state::encode((self.options.load(Ordering::Relaxed), self.fs.save_state()))
+    }
+
+    pub fn restore_state(&self, state: &[u8]) -> io::Result<()> {
+        let (options, fs): (u64, Vec<u8>) = state::decode(state)?;
+        self.options.store(options, Ordering::Relaxed);
+        self.fs.restore_state(&fs)
     }
 
     #[allow(clippy::cognitive_complexity)]

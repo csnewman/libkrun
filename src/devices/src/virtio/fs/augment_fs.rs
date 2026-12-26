@@ -10,9 +10,10 @@
 // One-shot files can only be looked up once — the name is removed from the
 // directory on first lookup so subsequent lookups return ENOENT.
 
+use bincode::{Decode, Encode};
 #[cfg(target_os = "macos")]
 use crossbeam_channel::Sender;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::io;
 use std::mem;
@@ -29,6 +30,7 @@ use super::filesystem::{
 };
 use super::fuse;
 use super::inode_alloc::InodeAllocator;
+use super::state;
 use super::virtual_entry::{VIRTUAL_BLKSIZE, VirtualDirEntry, VirtualEntry, VirtualEntryContent};
 #[cfg(target_os = "windows")]
 use super::windows::fs_utils;
@@ -46,6 +48,14 @@ const VIRTUAL_HANDLE: Handle = 0;
 
 /// Persistent virtual entries never change.
 const VIRTUAL_TIMEOUT: Duration = Duration::MAX;
+
+/// The virtual entries that one-shot use has left, and the state of the inner filesystem.
+#[derive(Encode, Decode)]
+struct AugmentState {
+    named: HashSet<Inode>,
+    inodes: HashSet<Inode>,
+    inner: Vec<u8>,
+}
 
 /// Overlay that injects virtual inodes into an inner `FileSystem`.
 pub struct AugmentFs<T> {
@@ -159,6 +169,34 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
 
     fn destroy(&self) {
         self.inner.destroy()
+    }
+
+    fn save_state(&self) -> Vec<u8> {
+        state::encode(AugmentState {
+            named: self
+                .name_to_inode
+                .read()
+                .unwrap()
+                .values()
+                .copied()
+                .collect(),
+            inodes: self.inodes.read().unwrap().keys().copied().collect(),
+            inner: self.inner.save_state(),
+        })
+    }
+
+    fn restore_state(&self, state: &[u8]) -> io::Result<()> {
+        let state: AugmentState = state::decode(state)?;
+        // The entries are the same as in the VM that was saved, so they have the same numbers.
+        self.name_to_inode
+            .write()
+            .unwrap()
+            .retain(|_, inode| state.named.contains(inode));
+        self.inodes
+            .write()
+            .unwrap()
+            .retain(|inode, _| state.inodes.contains(inode));
+        self.inner.restore_state(&state.inner)
     }
 
     fn lookup(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {

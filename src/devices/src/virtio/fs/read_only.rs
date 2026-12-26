@@ -81,6 +81,14 @@ impl FileSystem for PassthroughFsRo {
         self.inner.destroy()
     }
 
+    fn save_state(&self) -> Vec<u8> {
+        self.inner.save_state()
+    }
+
+    fn restore_state(&self, state: &[u8]) -> io::Result<()> {
+        self.inner.restore_state(state)
+    }
+
     fn lookup(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
         self.inner.lookup(ctx, parent, name)
     }
