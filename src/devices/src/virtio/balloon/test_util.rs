@@ -95,6 +95,12 @@ impl<'a> TestDevice<'a> {
             .len(mem)
     }
 
+    /// An interrupt whose signals [`TestDevice::signaled`] tells.
+    #[cfg(target_os = "macos")]
+    pub(super) fn interrupt(&self) -> InterruptTransport {
+        InterruptTransport::from_handler(self.used_queue_signal.clone())
+    }
+
     pub(super) fn signaled(&self) -> bool {
         self.used_queue_signal.0.load(Ordering::SeqCst)
     }

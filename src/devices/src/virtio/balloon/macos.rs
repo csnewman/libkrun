@@ -36,8 +36,8 @@ pub(super) struct FreePageReclaim {
 struct Reclaimer {
     requests: Sender<ReclaimRequest>,
     done: PollableChannelReciever<u16>,
-    /// Reports sent to the thread that aren't done yet.
-    in_flight: usize,
+    /// The heads of the reports sent to the thread that aren't done yet.
+    in_flight: Vec<u16>,
 }
 
 enum ReclaimRequest {
@@ -55,7 +55,7 @@ impl FreePageReclaim {
     pub(super) fn can_take_report(&self) -> bool {
         self.reclaimer
             .as_ref()
-            .is_none_or(|reclaimer| reclaimer.in_flight < MAX_IN_FLIGHT)
+            .is_none_or(|reclaimer| reclaimer.in_flight.len() < MAX_IN_FLIGHT)
     }
 
     /// Gives the pages of the report `head` back to the host. Returns true if some of them are
@@ -105,7 +105,7 @@ impl FreePageReclaim {
                     .requests
                     .send(ReclaimRequest::Report { head, ranges })
                     .unwrap();
-                reclaimer.in_flight += 1;
+                reclaimer.in_flight.push(head);
                 true
             }
             _ => false,
@@ -116,8 +116,15 @@ impl FreePageReclaim {
     fn take_done(&mut self) -> Option<u16> {
         let reclaimer = self.reclaimer.as_mut()?;
         let head = reclaimer.done.try_recv().ok().flatten()?;
-        reclaimer.in_flight -= 1;
+        if let Some(index) = reclaimer.in_flight.iter().position(|&h| h == head) {
+            reclaimer.in_flight.swap_remove(index);
+        }
         Some(head)
+    }
+
+    /// The heads of the reports that the guest still waits for.
+    pub(super) fn in_flight(&self) -> &[u16] {
+        self.reclaimer.as_ref().map_or(&[], |r| &r.in_flight)
     }
 
     pub(super) fn done_fd(&self) -> Option<RawFd> {
@@ -134,7 +141,7 @@ impl FreePageReclaim {
         let _ = reclaimer.requests.send(ReclaimRequest::Flush(flushed));
         let _ = flush_done.recv();
         while let Ok(Some(_)) = reclaimer.done.try_recv() {}
-        reclaimer.in_flight = 0;
+        reclaimer.in_flight.clear();
     }
 }
 
@@ -149,7 +156,7 @@ impl Reclaimer {
         Ok(Self {
             requests,
             done,
-            in_flight: 0,
+            in_flight: Vec::new(),
         })
     }
 }
@@ -307,7 +314,7 @@ mod tests {
         }
 
         fn in_flight(&self) -> usize {
-            self.balloon.reclaim.reclaimer.as_ref().unwrap().in_flight
+            self.balloon.reclaim.in_flight().len()
         }
 
         fn handle_reclaim_done(&mut self) {
@@ -520,7 +527,7 @@ mod tests {
         assert!(!dev.signaled());
         assert_eq!(dev.balloon.reclaim.done_fd(), done_fd);
         let reclaimer = dev.balloon.reclaim.reclaimer.as_ref().unwrap();
-        assert_eq!(reclaimer.in_flight, 0);
+        assert!(reclaimer.in_flight.is_empty());
         assert!(reclaimer.done.is_empty());
         let mut poll_fds = [PollFd::new(reclaimer.done.as_fd(), PollFlags::POLLIN)];
         assert_eq!(poll(&mut poll_fds, PollTimeout::ZERO).unwrap(), 0);
@@ -550,6 +557,60 @@ mod tests {
         assert_eq!(dev.used(), 1);
         assert!(dev.signaled());
         assert_eq!(dev.in_flight(), 0);
+    }
+
+    #[test]
+    fn test_report_in_flight_is_used_after_a_restore() {
+        let mem = guest_memory();
+        let mut dev = TestDevice::new(&mem, Some(FreePageReportingMode::Replace));
+        dev.report(&[(0x40_0000, 2 << 20)]);
+        assert!(!dev.balloon.process_frq());
+        let queues = dev.balloon.pause().unwrap();
+        let state = dev.balloon.save_state();
+        assert_eq!(dev.used(), 0);
+
+        let mut restored = Balloon::new().unwrap();
+        restored.restore_state(&state).unwrap();
+        let interrupt = dev.interrupt();
+        restored.resume(mem.clone(), interrupt, queues).unwrap();
+
+        assert_eq!(dev.used(), 1);
+        assert_eq!(dev.frq.used.ring[0].get().id, 0);
+        assert!(dev.signaled());
+        assert!(restored.save_state().is_empty());
+    }
+
+    #[test]
+    fn test_report_in_flight_is_used_once_if_the_vm_goes_on_after_a_snapshot() {
+        let mem = guest_memory();
+        let mut dev = TestDevice::new(&mem, Some(FreePageReportingMode::Replace));
+        dev.report(&[(0x40_0000, 2 << 20)]);
+        assert!(!dev.balloon.process_frq());
+        let queues = dev.balloon.pause().unwrap();
+        assert!(!dev.balloon.save_state().is_empty());
+        let interrupt = dev.interrupt();
+        dev.balloon.resume(mem.clone(), interrupt, queues).unwrap();
+        assert_eq!(dev.used(), 0);
+
+        let WorkerMessage::ReclaimMemory(reply_sender, _, _) =
+            dev.worker.recv_timeout(TIMEOUT).unwrap()
+        else {
+            panic!("unexpected worker message");
+        };
+        reply_sender.send(true).unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        while dev.used() == 0 {
+            assert!(Instant::now() < deadline, "report not used");
+            sleep(Duration::from_millis(1));
+            dev.handle_reclaim_done();
+        }
+        assert_eq!(dev.used(), 1);
+        assert!(dev.balloon.save_state().is_empty());
+    }
+
+    #[test]
+    fn test_truncated_state_is_rejected() {
+        assert!(Balloon::new().unwrap().restore_state(&[1, 0, 2]).is_err());
     }
 
     #[test]

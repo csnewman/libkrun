@@ -1,6 +1,8 @@
 use std::cmp;
 use std::io::Write;
 use std::mem::size_of;
+#[cfg(target_os = "macos")]
+use std::mem::take;
 
 use utils::eventfd::EventFd;
 use vm_memory::{ByteValued, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
@@ -99,6 +101,10 @@ pub struct Balloon {
     pub(crate) device_state: DeviceState,
     config: VirtioBalloonConfig,
     pub(super) reclaim: FreePageReclaim,
+    /// The heads of the reports that were being reclaimed when the snapshot was taken that this
+    /// device is restored from.
+    #[cfg(target_os = "macos")]
+    interrupted_reports: Vec<u16>,
 }
 
 impl Balloon {
@@ -112,6 +118,8 @@ impl Balloon {
             device_state: DeviceState::Inactive,
             config: VirtioBalloonConfig::default(),
             reclaim: Default::default(),
+            #[cfg(target_os = "macos")]
+            interrupted_reports: Vec::new(),
         })
     }
 
@@ -256,6 +264,52 @@ impl VirtioDevice for Balloon {
     /// ours is running — just hand the queues over.
     fn pause(&mut self) -> std::result::Result<Vec<DeviceQueue>, PauseError> {
         Ok(self.queues.take().unwrap_or_default())
+    }
+
+    /// Reports that are still being reclaimed can't be waited for, as reclaiming needs the VMM,
+    /// which is busy with the snapshot.
+    #[cfg(target_os = "macos")]
+    fn save_state(&self) -> Vec<u8> {
+        self.reclaim
+            .in_flight()
+            .iter()
+            .flat_map(|head| head.to_le_bytes())
+            .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn restore_state(&mut self, state: &[u8]) -> std::result::Result<(), crate::Error> {
+        let (heads, []) = state.as_chunks() else {
+            return Err(crate::Error::Snapshot(
+                "balloon: the snapshot's state is truncated".into(),
+            ));
+        };
+        self.interrupted_reports = heads.iter().map(|&head| u16::from_le_bytes(head)).collect();
+        Ok(())
+    }
+
+    /// The guest reports no more pages until it gets back those of an earlier report. Here
+    /// nothing reclaims them, so it gets them as they are, which only costs memory.
+    #[cfg(target_os = "macos")]
+    fn resume(
+        &mut self,
+        mem: GuestMemoryMmap,
+        interrupt: InterruptTransport,
+        mut queues: Vec<DeviceQueue>,
+    ) -> ActivateResult {
+        let heads = take(&mut self.interrupted_reports);
+        if let Some(DeviceQueue { queue, .. }) = queues.get_mut(FRQ_INDEX) {
+            for &head in &heads {
+                if let Err(e) = queue.add_used(&mem, head, 0) {
+                    error!("failed to add used elements to the queue: {e:?}");
+                }
+            }
+        }
+        self.activate(mem, interrupt, queues)?;
+        if !heads.is_empty() {
+            self.device_state.signal_used_queue();
+        }
+        Ok(())
     }
 
     fn is_activated(&self) -> bool {
