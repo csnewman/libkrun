@@ -207,13 +207,15 @@ impl BusDevice for RTC {
 }
 
 /// Version of the RTC snapshot encoding.
-const RTC_SNAPSHOT_VERSION: u8 = 2;
+const RTC_SNAPSHOT_VERSION: u8 = 3;
 
-/// Resume-critical RTC state. `now_ns` is the absolute tick value so restore can
-/// re-anchor against the host clock.
+/// Resume-critical RTC state. `now_ns` is the absolute tick value when the host's
+/// real time was `real_ns`. The clock goes on while the VM is only a snapshot, as
+/// a computer's does while it's off.
 #[derive(Encode, Decode)]
 struct RtcState {
     now_ns: i64,
+    real_ns: i64,
     match_value: u32,
     load: u32,
     imsc: u32,
@@ -224,6 +226,7 @@ impl Snapshottable for RTC {
     fn save(&self) -> std::result::Result<SavedState, crate::Error> {
         let state = RtcState {
             now_ns: self.tick_offset + (host_clock_ns() - self.previous_now) as i64,
+            real_ns: utils::time::get_time(utils::time::ClockType::Real) as i64,
             match_value: self.match_value,
             load: self.load,
             imsc: self.imsc,
@@ -247,7 +250,8 @@ impl Snapshottable for RTC {
         let (s, _): (RtcState, _) =
             bincode::decode_from_slice(&state.bytes, bincode::config::standard())
                 .map_err(|e| crate::Error::Snapshot(format!("rtc: {e}")))?;
-        self.tick_offset = s.now_ns;
+        self.tick_offset =
+            s.now_ns + (utils::time::get_time(utils::time::ClockType::Real) as i64 - s.real_ns);
         self.previous_now = host_clock_ns();
         self.match_value = s.match_value;
         self.load = s.load;
@@ -334,6 +338,19 @@ mod tests {
         assert_eq!(restored.imsc, 1);
         // The captured absolute tick is re-anchored, so the clock reads back
         // within a second of the original.
+        assert!(restored.get_time().abs_diff(rtc.get_time()) <= 1);
+
+        // An hour passes until the restore.
+        let (mut earlier, _): (RtcState, _) =
+            bincode::decode_from_slice(&state.bytes, bincode::config::standard()).unwrap();
+        earlier.now_ns -= 3600 * utils::time::NANOS_PER_SECOND as i64;
+        earlier.real_ns -= 3600 * utils::time::NANOS_PER_SECOND as i64;
+        restored
+            .restore(&SavedState {
+                version: RTC_SNAPSHOT_VERSION,
+                bytes: bincode::encode_to_vec(&earlier, bincode::config::standard()).unwrap(),
+            })
+            .unwrap();
         assert!(restored.get_time().abs_diff(rtc.get_time()) <= 1);
 
         // A truncated or wrong-version blob is rejected, not half-applied.
